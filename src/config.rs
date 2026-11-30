@@ -48,7 +48,7 @@ pub struct Argo {
 
 /// A Prometheus-compatible or log backend, reached through the API server's service proxy
 /// (`service`), or directly (`url`).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Endpoint {
     /// prometheus, victoriametrics, thanos, mimir · loki, victorialogs
     pub kind: String,
@@ -62,9 +62,21 @@ pub struct Endpoint {
     pub path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub https: bool,
+    /// Loki's names for the namespace and pod labels, when they aren't `namespace` and `pod`
+    /// (`k8s_namespace_name` and `k8s_pod_name` when OpenTelemetry ships the logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<[String; 2]>,
 }
 
 impl Endpoint {
+    /// The namespace and pod label names in Loki.
+    pub fn log_labels(&self) -> (&str, &str) {
+        match &self.labels {
+            Some([ns, pod]) => (ns, pod),
+            None => ("namespace", "pod"),
+        }
+    }
+
     pub fn describe(&self) -> String {
         let at = self
             .url
@@ -210,9 +222,7 @@ mod tests {
                 metrics: Some(Endpoint {
                     kind: "prometheus".into(),
                     service: Some("monitoring/prometheus-operated:9090".into()),
-                    url: None,
-                    path: String::new(),
-                    https: false,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

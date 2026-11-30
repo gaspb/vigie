@@ -1,7 +1,8 @@
-//! Metrics (PromQL) and logs (LogQL, LogsQL), through the API server's service proxy: nothing to
-//! port-forward, the kubeconfig's credentials are enough.
+//! Metrics (PromQL) and logs (LogQL, LogsQL), through the API server's service proxy (or a
+//! port-forward when the API server can't reach the service): the kubeconfig's credentials are enough.
 
 use crate::config::Endpoint;
+use crate::forward;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -63,22 +64,47 @@ pub async fn get(client: &kube::Client, ep: &Endpoint, path: &str) -> Result<Str
         .service
         .as_deref()
         .context("endpoint has neither service nor url")?;
-    let full = format!("{}{}{}", proxy_path(svc, ep.https)?, ep.path, path);
+    let rel = format!("{}{}", ep.path, path);
+    let forward = || async {
+        tokio::time::timeout(Duration::from_secs(30), forward::get(client, svc, &rel))
+            .await
+            .with_context(|| format!("{svc} did not answer in 30s (port-forward)"))?
+    };
+    if !ep.https && forward::known(svc) {
+        return forward().await;
+    }
+    let full = format!("{}{rel}", proxy_path(svc, ep.https)?);
     let req = http::Request::get(&full).body(vec![])?;
-    tokio::time::timeout(Duration::from_secs(30), client.request_text(req))
+    let res = tokio::time::timeout(Duration::from_secs(30), client.request_text(req))
         .await
-        .with_context(|| format!("{svc} did not answer in 30s"))?
-        .map_err(|e| match e {
-            kube::Error::Api(s) if s.code == 403 => anyhow::anyhow!(
-                "forbidden to reach {svc} through the API server (needs `get services/proxy`): {}",
+        .with_context(|| format!("{svc} did not answer in 30s"))?;
+    // 502/503: the API server could not reach it; a port-forward goes through the kubelet instead.
+    if let Err(kube::Error::Api(s)) = &res
+        && (s.code == 502 || s.code == 503)
+        && !ep.https
+    {
+        return match forward().await {
+            Ok(text) => {
+                forward::remember(svc);
+                Ok(text)
+            }
+            Err(e) => bail!(
+                "the API server cannot reach {svc} ({}), nor a port-forward to its pod: {e:#}",
                 s.message
             ),
-            kube::Error::Api(s) if s.code == 503 => {
-                anyhow::anyhow!("the API server cannot reach {svc}: {}", s.message)
-            }
-            kube::Error::Api(s) => anyhow::anyhow!("{svc}: {} ({})", s.message, s.code),
-            other => anyhow::anyhow!("{svc}: {other}"),
-        })
+        };
+    }
+    res.map_err(|e| match e {
+        kube::Error::Api(s) if s.code == 403 => anyhow::anyhow!(
+            "forbidden to reach {svc} through the API server (needs `get services/proxy`): {}",
+            s.message
+        ),
+        kube::Error::Api(s) if s.code == 503 => {
+            anyhow::anyhow!("the API server cannot reach {svc}: {}", s.message)
+        }
+        kube::Error::Api(s) => anyhow::anyhow!("{svc}: {} ({})", s.message, s.code),
+        other => anyhow::anyhow!("{svc}: {other}"),
+    })
 }
 
 fn prom_data(text: &str) -> Result<Value> {
@@ -392,7 +418,14 @@ pub async fn logs(
     let data = prom_data(&text)?;
     let mut out = vec![];
     for stream in data["result"].as_array().into_iter().flatten() {
-        let labels = stream["stream"].as_object().cloned().unwrap_or_default();
+        let mut labels = stream["stream"].as_object().cloned().unwrap_or_default();
+        // `pod` and `namespace` whatever Loki calls them, for the CLI and the panel.
+        let (ns, pod) = ep.log_labels();
+        for (from, to) in [(ns, "namespace"), (pod, "pod")] {
+            if let Some(v) = labels.get(from).cloned() {
+                labels.entry(to).or_insert(v);
+            }
+        }
         for v in stream["values"].as_array().into_iter().flatten() {
             out.push(LogLine {
                 ts: v[0].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -420,7 +453,12 @@ pub fn workload_log_query(ep: &Endpoint, sel: &Selector, grep: Option<&str>) -> 
             None => base,
         };
     }
-    let base = format!("{{{}}}", sel.labels());
+    let (ns, pod) = ep.log_labels();
+    let base = format!(
+        r#"{{{ns}="{}",{pod}=~"{}"}}"#,
+        label_escape(&sel.namespace),
+        label_escape(&sel.pod_re)
+    );
     match filter {
         Some(g) => format!(r#"{base} |~ "(?i){}""#, label_escape(g)),
         None => base,
@@ -440,6 +478,27 @@ mod tests {
         assert_eq!(
             proxy_path("logging/loki-gateway:80", true).unwrap(),
             "/api/v1/namespaces/logging/services/https:loki-gateway:80/proxy"
+        );
+    }
+
+    #[test]
+    fn log_queries_use_lokis_labels() {
+        let sel = Selector {
+            namespace: "api".into(),
+            pod_re: "api-.*".into(),
+        };
+        let mut ep = Endpoint {
+            kind: "loki".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            workload_log_query(&ep, &sel, None),
+            r#"{namespace="api",pod=~"api-.*"}"#
+        );
+        ep.labels = Some(["k8s_namespace_name".into(), "k8s_pod_name".into()]);
+        assert_eq!(
+            workload_log_query(&ep, &sel, Some("err")),
+            r#"{k8s_namespace_name="api",k8s_pod_name=~"api-.*"} |~ "(?i)err""#
         );
     }
 
