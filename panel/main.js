@@ -7,7 +7,7 @@ import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
-import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, healthColor, stageColor, copyable, shortName } from "./views.js";
+import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
 const SEP = "\u0001";
@@ -255,6 +255,7 @@ export default class Vigie extends View {
     if (this.existing((x) => x.kind === "workload" && x.cluster === cluster && x.wkind === kind && x.ns === ns && x.name === name, cx)) return;
     const tab = this.addTab({ kind: "workload", cluster, wkind: kind, ns, name, title: name, detail: null, metrics: null, charts: [], range: "1h" }, cx);
     this.loadWorkload(tab, cx, true);
+    this.loadDashboards(cluster, cx);
   }
 
   loadWorkload(tab, cx, withMetrics = false) {
@@ -368,6 +369,45 @@ export default class Vigie extends View {
       catch (e) { tab.error = String(e.message ?? e); }
       cx.notify();
     });
+  }
+
+  /** The cluster's Grafana dashboards, read once per panel (↻ reads them again). */
+  loadDashboards(cluster, cx, again = false) {
+    const s = this.state(cluster);
+    if (!this.cluster(cluster)?.metrics || (s.dashboards && !again) || s.dashboards?.loading) return;
+    s.dashboards = { list: s.dashboards?.list ?? null, loading: true, error: null };
+    cx.spawn(async (cx) => {
+      try { s.dashboards = { list: (await call("GET", `/clusters/${enc(cluster)}/dashboards`)).dashboards, loading: false, error: null }; }
+      catch (e) { s.dashboards = { list: null, loading: false, error: String(e.message ?? e) }; }
+      cx.notify();
+    });
+  }
+
+  openDashboards(cluster, cx) {
+    if (this.existing((x) => x.kind === "dashboards" && x.cluster === cluster, cx)) return;
+    this.addTab({ kind: "dashboards", cluster, title: `dashboards · ${cluster}` }, cx);
+    this.loadDashboards(cluster, cx);
+  }
+
+  /** A dashboard with its variables filled for `ctx` ({namespace, kind, name}), or for everything. */
+  openDashboard(cluster, d, ctx, cx) {
+    const same = (x) => x.kind === "dashboard" && x.cluster === cluster && x.dash === d.id && JSON.stringify(x.ctx) === JSON.stringify(ctx);
+    if (this.existing(same, cx)) return;
+    const short = d.title.split(" / ").pop();
+    const tab = this.addTab({ kind: "dashboard", cluster, dash: d.id, ctx, title: ctx?.name ? `${short} · ${ctx.name}` : short, range: "1h", data: null }, cx);
+    this.loadDashboard(tab, cx);
+  }
+
+  loadDashboard(tab, cx) {
+    tab.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        tab.data = await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, range: tab.range, ...(tab.ctx ?? {}) });
+        tab.error = null;
+      } catch (e) { tab.error = String(e.message ?? e); }
+      finally { tab.loading = false; cx.notify(); }
+    });
+    cx.notify();
   }
 
   openAdd(cx) {
@@ -558,6 +598,7 @@ export default class Vigie extends View {
         { label: "Overview", run: (cx) => this.openOverview(name, cx) },
         c?.metrics && { label: "Metrics (PromQL)", run: (cx) => this.openQuery(name, "promql", cx) },
         c?.logs && { label: "Logs query", run: (cx) => this.openQuery(name, "logql", cx) },
+        c?.metrics && { label: "Grafana dashboards", run: (cx) => this.openDashboards(name, cx) },
         { label: "Discover again", run: (cx) => this.rediscover(name, cx) },
         "-",
         { label: "Copy name", run: (cx) => this.copy(name, "the name", cx) },
@@ -765,7 +806,9 @@ export default class Vigie extends View {
             .when(tab?.kind === "query", (e) => e.child(queryBody(this, tab, t)))
             .when(tab?.kind === "object", (e) => e.child(objectBody(this, tab, t)))
             .when(tab?.kind === "add", (e) => e.child(addBody(this, tab, t)))
-            .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))))))
+            .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
+            .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))
+            .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t)))))))
       .when(Boolean(this.ctx), (e) => e.child(menuLayer(this, t, settings().zoom ?? 1)))
       .when(Boolean(this.toast), (e) => e.child(div().absolute().bottom(14).right(14).px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).child(this.toast)));
   }

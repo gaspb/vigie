@@ -21,7 +21,7 @@ const num = (v) => {
 
 export const fmt = {
   num,
-  cores: (v) => (v === null || v === undefined ? "–" : v >= 1 ? `${v.toFixed(2)} cores` : `${Math.round(v * 1000)}m`),
+  cores: (v) => (v === null || v === undefined ? "–" : v >= 1 ? `${v.toFixed(2)} cores` : v >= 0.01 ? `${Math.round(v * 1000)}m` : `${(v * 1000).toFixed(1)}m`),
   bytes: (v) => {
     if (v === null || v === undefined) return "–";
     if (v >= 2 ** 30) return `${(v / 2 ** 30).toFixed(2)} GiB`;
@@ -37,6 +37,23 @@ export const fmt = {
   },
 };
 
+/** A Grafana unit (`bytes`, `percentunit`, `s`, `reqps`…) as a formatter; CPU panels without one in cores. */
+export function grafanaUnit(unit, title = "") {
+  const suffix = (f, sfx) => (v) => (v === null || v === undefined ? "–" : `${f(v)}${sfx}`);
+  switch (unit) {
+    case "bytes": case "decbytes": return fmt.bytes;
+    case "Bps": case "binBps": return suffix(fmt.bytes, "/s");
+    case "bps": case "binbps": return suffix(num, " b/s");
+    case "percentunit": return suffix((v) => (v * 100).toFixed(1), "%");
+    case "percent": return suffix((v) => v.toFixed(1), "%");
+    case "s": return fmt.guess("_seconds");
+    case "ms": return suffix(num, " ms");
+    case "reqps": case "ops": case "rps": return suffix(num, "/s");
+    case "pps": return suffix(num, " p/s");
+    default: return /cpu/i.test(title) && !/throttl|%/i.test(title) ? fmt.cores : num;
+  }
+}
+
 export const clock = (ts) => {
   const d = new Date(ts * 1000);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -46,7 +63,7 @@ export const clock = (ts) => {
  * `points`: [[unix seconds, value]]. `error`: shown instead of the bars. `note`: a line under the
  * title (the query, the pods).
  */
-export function barChart(id, points, { t, title, color, format = num, height = 56, error, note, onClick }) {
+export function barChart(id, points, { t, title, color, format = num, height = 56, error, note, onClick, bare = false }) {
   const vals = (points ?? []).map((p) => p[1]).filter((v) => Number.isFinite(v));
   const max = vals.length ? Math.max(...vals) : 0, last = vals.length ? vals[vals.length - 1] : null;
   const c = color ?? t.accent, scale = max > 0 ? height / max : 0;
@@ -68,7 +85,7 @@ export function barChart(id, points, { t, title, color, format = num, height = 5
           .tooltip(`${format(p[1])} · ${clock(p[0])}`))))
       .child(h_flex().text_size(10).text_color(t.dim).child(div().child(clock(points[0][0]))).child(div().flex_1()).child(div().child(clock(points[n - 1][0]))));
   }
-  return v_flex().id(id).gap(6).p(10).rounded(8).border_1().border_color(t.border).min_w(0)
+  return v_flex().id(id).gap(6).min_w(0).when(!bare, (e) => e.p(10).rounded(8).border_1().border_color(t.border))
     .when(Boolean(onClick), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)))
     .child(head)
     .when(Boolean(note), (e) => e.child(div().text_size(10.5).text_color(t.dim).truncate().child(note)))
