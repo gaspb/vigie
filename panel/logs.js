@@ -267,7 +267,7 @@ export function logsBody(view, tab, t) {
         const out = picked.size ? tab.pickedLines : lines.map((l) => (showPod ? `${l.pod} ${l.line}` : l.line));
         view.copy(out.join("\n"), picked.size ? `${picked.size} entries` : `${lines.length} lines`, cx);
       }, { t }),
-      view.button(`vigie-logs-ask-${tab.id}`, picked.size ? `Ask agent about ${picked.size}` : "Ask agent", (cx) => view.ask(tab, cx), { t, color: picked.size ? t.accent : undefined }),
+      view.button(`vigie-logs-ask-${tab.id}`, picked.size ? `Ask agent about ${picked.size}` : "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true }),
     ]))
     .child(bars(view, tab, t))
     .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-logs-err-${tab.id}`, tab.error)))
@@ -289,7 +289,7 @@ function detail(view, tab, t, sel, { font, size, podColor }) {
   const head = h_flex().gap(8).items_center().text_size(11.5).text_color(t.muted);
   const box = v_flex().id(`vigie-logsel-${tab.id}`).max_h(300).flex_none().overflow_y_scroll().border_t(1).border_color(t.border).bg(t.raised).px(14).py(10).gap(8);
   const buttons = [
-    view.button(`vigie-logsel-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, color: t.accent }),
+    view.button(`vigie-logsel-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true }),
     view.button(`vigie-logsel-copy-${tab.id}`, "Copy", (cx) => view.copy(tab.pickedLines.join("\n"), sel.length === 1 ? "the entry" : `${sel.length} entries`, cx), { t }),
     view.button(`vigie-logsel-close-${tab.id}`, "✕", clear, { t }),
   ];

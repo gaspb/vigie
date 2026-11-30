@@ -3,7 +3,8 @@
 // vigie CLI). A new agent in its own tab by default; Tab picks another, or one running in this
 // space. Log lines only go along from local/dev/test clusters, unless picked by hand.
 import { div } from "gpui-kit";
-import { h_flex, Input } from "gpui-base";
+import { h_flex, v_flex, Input, TextView } from "gpui-base";
+import { tint } from "./chart.js";
 import { agents, hc, knownAgents, run } from "herdr";
 
 function targets(view) {
@@ -121,27 +122,62 @@ export function sendAsk(view, tab, cx) {
 
 function targetName(target) {
   if (!target) return "looking for agents…";
-  if (target.fresh) return `new ${target.fresh.name} tab`;
+  if (target.fresh) return `New ${target.fresh.name}`;
   const g = target.agent;
-  return `${g.app ?? g.title ?? "agent"} · ${g.tab_name ?? g.address}${g.status ? ` · ${g.status}` : ""}`;
+  return `${g.app ?? g.title ?? "agent"} · ${g.tab_name ?? g.address}`;
 }
 
 function about(view, tab) {
   const n = tab.kind === "logs" ? tab.picked?.size ?? 0 : 0;
-  if (!n) return `about ${tab.title}`;
+  if (!n) return tab.title;
   const stage = view.cluster(tab.cluster)?.stage;
-  return `about ${n} picked entr${n === 1 ? "y" : "ies"}${SAFE.includes(stage) ? "" : ` (they go along, on ${stage ?? "this cluster"})`}`;
+  return `${n} picked entr${n === 1 ? "y" : "ies"} of ${tab.title}${SAFE.includes(stage) ? "" : ` · they go along, on ${stage ?? "this cluster"}`}`;
 }
 
+const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** The ask composer: your question, to which agent, and (when asked) exactly what goes along. */
 export function askBar(view, tab, t) {
-  const a = tab.ask, name = targetName(a.targets[a.at]);
-  return h_flex().h(40).flex_none().px(10).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border).key_context("VigieAsk")
-    .child(div().text_size(12).text_color(t.muted).child("Ask"))
-    .child(div().id(`vigie-ask-agent-${tab.id}`).px(8).py(2).rounded(5).text_size(12).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { nextTarget(view, a); cx.notify(); })
-      .child(a.targets.length > 1 ? `${name} ▾` : name))
-    .child(div().text_size(12).text_color(t.muted).child(about(view, tab)))
-    .child(h_flex().h(28).flex_1().min_w(120).px(8).items_center().rounded(6).border_1().border_color(t.accent).bg(t.background)
-      .child(Input.new(view.askInput).flex_1().h_full().text_size(12)))
-    .child(div().text_size(11).text_color(t.dim).child(a.sending ? "sending…" : "Enter · Tab another agent · Esc"));
+  const a = tab.ask, target = a.targets[a.at], font = view.font();
+  const text = context(view, tab, view.askInput.value());
+  const lines = text.split("\n");
+  const status = (g) => (g.status === "idle" || g.status === "done" ? t.ansi2 : g.status ? t.ansi3 : t.dim);
+  const chip = (x, i) => {
+    const on = i === a.at;
+    return h_flex().id(`vigie-ask-to-${tab.id}-${i}`).h(24).px(10).gap(6).items_center().rounded(12).text_size(11.5).cursor_pointer()
+      .border_1().border_color(on ? t.accent : t.border).bg(on ? tint(t.accent, "26") : t.background).text_color(on ? t.foreground : t.muted)
+      .hover((s) => s.border_color(t.accent))
+      .on_click((_e, cx) => { a.at = i; view.askChoice = x.key; view.askInput.focus(); cx.notify(); })
+      .when(Boolean(x.agent), (e) => e.child(div().w(6).h(6).rounded(3).bg(status(x.agent))))
+      .when(Boolean(x.fresh), (e) => e.child(div().text_color(on ? t.accent : t.dim).child("+")))
+      .child(targetName(x))
+      .when(Boolean(x.agent?.status), (e) => e.child(div().text_size(10.5).text_color(t.dim).child(x.agent.status)));
+  };
+  const toggle = div().id(`vigie-ask-ctx-${tab.id}`).px(8).h(24).flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
+    .text_color(a.showContext ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => { a.showContext = !a.showContext; view.askInput.focus(); cx.notify(); })
+    .child(`${a.showContext ? "▾ Hide" : "▸ Show"} what goes along · ${lines.length} lines`);
+  return v_flex().flex_none().mx(12).my(10).p(14).gap(10).rounded(10).border_1().border_color(tint(t.accent, "99")).bg(t.raised).shadow_lg()
+    .key_context("VigieAsk")
+    .child(h_flex().gap(10).items_center()
+      .child(div().text_size(13.5).font_semibold().child("Ask an agent"))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`about ${about(view, tab)}`))
+      .child(view.button(`vigie-ask-close-${tab.id}`, "✕", (cx) => closeAsk(view, tab, cx), { t })))
+    .child(h_flex().h(38).px(12).items_center().rounded(8).border_1().border_color(t.accent).bg(t.background)
+      .child(Input.new(view.askInput).flex_1().h_full().text_size(13.5)))
+    .child(h_flex().gap(6).flex_wrap().items_center()
+      .child(div().text_size(11).text_color(t.dim).pr(2).child("To"))
+      .children(a.targets.length ? a.targets.map(chip) : [div().text_size(11.5).text_color(t.dim).child("looking for agents…")]))
+    .child(h_flex().gap(8).items_center()
+      .child(toggle)
+      .child(div().flex_1())
+      .child(div().text_size(11).text_color(t.dim).child("Enter sends · Tab next agent · Esc closes"))
+      .child(view.button(`vigie-ask-send-${tab.id}`, a.sending ? "Sending…" : target?.fresh ? "Ask in a new tab" : "Send", (cx) => sendAsk(view, tab, cx), { t, primary: true, disabled: !target || a.sending })))
+    .when(Boolean(a.showContext), (e) => e.child(v_flex().gap(6)
+      .child(h_flex().items_center().text_size(11).text_color(t.dim)
+        .child(div().flex_1().child("Sent as is, your question first"))
+        .child(view.button(`vigie-ask-copy-${tab.id}`, "Copy", (cx) => view.copy(text, "what goes along", cx), { t })))
+      .child(v_flex().id(`vigie-ask-preview-${tab.id}`).max_h(260).overflow_y_scroll().p(10).rounded(8).bg(t.background)
+        .font_family(font.font_family).text_size(11.5).text_color(t.muted)
+        .children(lines.map((l, i) => TextView.html(`vigie-ask-l-${tab.id}-${i}`, esc(l) || "&nbsp;").selectable(true))))));
 }
