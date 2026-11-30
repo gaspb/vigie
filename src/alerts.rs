@@ -203,7 +203,15 @@ pub async fn check(
             "KubeContainer",
             "KubeHpa",
         ];
-        let mut groups: Vec<(String, String, String, Vec<String>, String)> = vec![];
+        struct Group {
+            alertname: String,
+            ns: String,
+            body: String,
+            subjects: Vec<String>,
+            severity: String,
+            instances: Vec<Value>,
+        }
+        let mut groups: Vec<Group> = vec![];
         for a in firing(client, ep).await.unwrap_or_default() {
             let l = &a["labels"];
             let alertname = l["alertname"].as_str().unwrap_or("").to_string();
@@ -223,6 +231,7 @@ pub async fn check(
                 "statefulset",
                 "daemonset",
                 "job_name",
+                "resource_name",
                 "service",
                 "instance",
             ]
@@ -239,54 +248,65 @@ pub async fn check(
                 .or(a["annotations"]["message"].as_str())
                 .unwrap_or("")
                 .to_string();
-            match groups.iter_mut().find(|g| g.0 == alertname && g.1 == ns) {
+            let instance = json!({ "labels": a["labels"], "annotations": a["annotations"], "active_at": a["activeAt"], "value": a["value"] });
+            match groups
+                .iter_mut()
+                .find(|g| g.alertname == alertname && g.ns == ns)
+            {
                 Some(g) => {
                     if !subject.is_empty() {
-                        g.3.push(subject);
+                        g.subjects.push(subject);
                     }
-                    if severity_rank(&severity) > severity_rank(&g.4) {
-                        g.4 = severity;
+                    if severity_rank(&severity) > severity_rank(&g.severity) {
+                        g.severity = severity;
+                    }
+                    if g.instances.len() < 20 {
+                        g.instances.push(instance);
                     }
                 }
-                None => groups.push((
+                None => groups.push(Group {
                     alertname,
                     ns,
                     body,
-                    if subject.is_empty() {
+                    subjects: if subject.is_empty() {
                         vec![]
                     } else {
                         vec![subject]
                     },
                     severity,
-                )),
+                    instances: vec![instance],
+                }),
             }
         }
-        for (alertname, ns, body, subjects, severity) in groups {
-            let where_ = if ns.is_empty() {
+        for g in groups {
+            let where_ = if g.ns.is_empty() {
                 String::new()
             } else {
-                format!(" in {ns}")
+                format!(" in {}", g.ns)
             };
-            let what = match subjects.as_slice() {
+            let what = match g.subjects.as_slice() {
                 [] => String::new(),
                 [one] => one.clone(),
                 many => format!("{} and {} more", many[0], many.len() - 1),
             };
-            let body = [body, what]
+            let body = [g.body, what]
                 .into_iter()
                 .filter(|x| !x.is_empty())
                 .collect::<Vec<_>>()
                 .join(" · ");
             push(
-                format!("prom:{alertname}:{ns}"),
-                if severity_rank(&severity) >= 3 {
+                format!("prom:{}:{}", g.alertname, g.ns),
+                if severity_rank(&g.severity) >= 3 {
                     "error"
                 } else {
                     "warning"
                 },
-                format!("{alertname}{where_} on {name}"),
+                format!("{}{where_} on {name}", g.alertname),
                 body,
-                json!({ "kind": "alert", "ns": ns, "name": subjects.first() }),
+                json!({
+                    "kind": "alert", "ns": g.ns, "name": g.subjects.first(), "alertname": g.alertname,
+                    "severity": g.severity, "instances": g.instances,
+                }),
                 false,
                 false,
             );

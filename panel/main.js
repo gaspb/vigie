@@ -9,11 +9,11 @@ import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
-import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
+import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, alertBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
 // Views that open in place of the one shown (a breadcrumb leads back); the others get a tab.
-const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard"];
+const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard", "alert"];
 const SEP = "\u0001";
 const enc = encodeURIComponent;
 
@@ -240,6 +240,7 @@ export default class Vigie extends View {
       case "logs": return { ...base, ...pick(["wkind", "ns", "name", "pod", "source", "since"]), grep: tab.grepInput?.value() || undefined };
       case "object": return { ...base, ...pick(["okind", "ns", "name", "group"]) };
       case "dashboard": return { ...base, ...pick(["dash", "ctx", "range"]) };
+      case "alert": return { ...base, ...pick(["ns", "alertname"]) };
       case "query": {
         const query = tab.inputState?.value() ?? "";
         return { ...base, ...pick(["lang", "range"]), query, title: query ? (query.length > 40 ? `${query.slice(0, 40)}…` : query) : tab.title };
@@ -278,6 +279,7 @@ export default class Vigie extends View {
       case "object": this.openObject(c, spec.group ?? "", spec.okind, spec.ns, spec.name, cx); break;
       case "dashboard": this.openDashboard(c, { id: spec.dash, title: spec.title }, spec.ctx ?? null, cx); break;
       case "query": this.openQuery(c, spec.lang, cx, spec.query); break;
+      case "alert": this.openAlert({ cluster: c, ns: spec.ns, alertname: spec.alertname }, cx); break;
       case "logs": {
         this.openLogs(c, spec.wkind, spec.ns, spec.name, spec.pod ?? null, cx);
         const tab = this.activeTab();
@@ -605,13 +607,44 @@ export default class Vigie extends View {
   }
 
 
-  /** What an alert points at: an app, a workload, or the cluster for a Prometheus alert. */
+  /** What an alert points at: an app, a workload, or the alert itself for a Prometheus alert. */
   openTarget(x, cx) {
     const s = this.state(x.cluster);
     if (!s.open) this.toggleCluster(x.cluster, cx);
     if (x.kind === "app") this.openApp(x.cluster, x.ns, x.name, cx);
     else if (x.kind === "workload") this.openWorkload(x.cluster, x.wkind, x.ns, x.name, cx);
+    else if (x.kind === "alert" && x.alertname) this.openAlert(x, cx);
     else this.openOverview(x.cluster, cx);
+  }
+
+  /** A Prometheus alert: what fires, since when, its labels; `x` as the engine's target. */
+  openAlert(x, cx) {
+    const ns = x.ns ?? "";
+    this.show({ kind: "alert", cluster: x.cluster, ns, alertname: x.alertname, severity: x.severity, instances: x.instances ?? null, title: x.alertname },
+      (t) => t.kind === "alert" && t.cluster === x.cluster && t.ns === ns && t.alertname === x.alertname, cx);
+    if (!this.alerts) checkAlerts(this, cx);
+  }
+
+  /** The alert as the last check saw it, or null once it stopped firing. */
+  liveAlert(tab) {
+    return this.alerts?.alerts?.find((a) => a.cluster === tab.cluster && a.target?.kind === "alert"
+      && a.target.alertname === tab.alertname && (a.target.ns ?? "") === tab.ns)?.target ?? null;
+  }
+
+  /** What an alert's labels name, `{name, open(cx)}`: a workload, else a pod; null for neither. */
+  labeled(cluster, l) {
+    const ns = l.namespace ?? l.exported_namespace;
+    if (!ns) return null;
+    const kinds = { deployment: "Deployment", statefulset: "StatefulSet", daemonset: "DaemonSet", cronjob: "CronJob" };
+    const workload = (kind, name) => ({ name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
+    for (const [k, kind] of Object.entries(kinds)) if (l[k]) return workload(kind, l[k]);
+    const rk = l.resource_kind, rn = l.resource_name;
+    if (rk === "ReplicaSet" && rn) return workload("Deployment", rn.replace(/-[a-z0-9]+$/, ""));
+    if (Object.values(kinds).includes(rk) && rn) return workload(rk, rn);
+    const pod = rk === "Pod" ? rn : l.pod;
+    if (!pod) return null;
+    const owner = l.owner_kind && l.owner_name ? `${l.owner_kind}/${l.owner_name}` : null;
+    return { name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
   }
 
   openAlerts(cx) {
@@ -1112,6 +1145,7 @@ export default class Vigie extends View {
             .when(tab?.kind === "logs", (e) => e.child(logsBody(this, tab, t)))
             .when(tab?.kind === "query", (e) => e.child(queryBody(this, tab, t)))
             .when(tab?.kind === "object", (e) => e.child(objectBody(this, tab, t)))
+            .when(tab?.kind === "alert", (e) => e.child(alertBody(this, tab, t)))
             .when(tab?.kind === "add", (e) => e.child(addBody(this, tab, t)))
             .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
             .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))

@@ -465,6 +465,48 @@ export function objectBody(view, tab, t) {
       .child(copyable(`vigie-obj-text-${tab.id}`, text)));
 }
 
+const LABELS_LAST = ["alertname", "severity", "prometheus", "job", "endpoint", "service", "instance", "uid"];
+
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (!Number.isFinite(s)) return "";
+  return s >= 86400 ? `${Math.floor(s / 86400)}d` : s >= 3600 ? `${Math.floor(s / 3600)}h` : s >= 60 ? `${Math.floor(s / 60)}m` : `${Math.floor(s)}s`;
+}
+
+export function alertBody(view, tab, t) {
+  const live = view.liveAlert(tab);
+  if (live) { tab.instances = live.instances ?? tab.instances; tab.severity = live.severity ?? tab.severity; }
+  const resolved = Boolean(view.alerts) && !live;
+  const list = tab.instances ?? [];
+  const sevColor = ["critical", "error", "page"].includes(tab.severity) ? t.ansi1 : t.ansi3;
+  const instance = (x, i) => {
+    const l = x.labels ?? {}, a = x.annotations ?? {};
+    const text = a.description ?? a.message ?? "";
+    const labels = Object.entries(l).filter(([k]) => !LABELS_LAST.includes(k)).concat(Object.entries(l).filter(([k]) => LABELS_LAST.includes(k) && k !== "alertname"));
+    const runbook = a.runbook_url ?? a.runbook;
+    const target = view.labeled(tab.cluster, l);
+    const id = `vigie-alert-${tab.id}-${i}`;
+    return v_flex().mx(10).mt(10).p(10).gap(6).rounded(8).border_1().border_color(t.border)
+      .child(h_flex().gap(8).items_center().text_size(12)
+        .child(div().font_semibold().flex_1().min_w(0).truncate().child(a.summary ?? l.pod ?? l.instance ?? tab.alertname))
+        .when(Boolean(x.active_at), (e) => e.child(div().text_color(t.dim).flex_none().child(`for ${ago(x.active_at)}`)))
+        .when(x.value != null && x.value !== "", (e) => e.child(div().text_color(t.dim).flex_none().child(`value ${fmt.num(Number(x.value))}`))))
+      .when(Boolean(text) && text !== a.summary, (e) => e.child(div().text_size(12).text_color(t.muted).child(copyable(`${id}-d`, text))))
+      .child(h_flex().gap(4).flex_wrap().children(labels.map(([k, v]) => div().px(6).py(1).rounded(5).text_size(11).bg(t.raised)
+        .child(div().flex().child(div().text_color(t.dim).child(`${k}=`)).child(div().text_color(t.foreground).child(String(v)))))))
+      .child(h_flex().gap(6)
+        .when(Boolean(target), (e) => e.child(view.button(`${id}-open`, `Open ${target?.name}`, (cx) => target.open(cx), { t })))
+        .when(Boolean(runbook), (e) => e.child(view.button(`${id}-rb`, "Copy runbook link", (cx) => view.copy(runbook, "the runbook link", cx), { t })))
+        .child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(JSON.stringify(x, null, 2), "the alert", cx), { t })));
+  };
+  return v_flex().size_full().min_h(0)
+    .child(toolbar(t, [div().font_semibold().child(tab.alertname), chip(t, tab.severity ?? "warning", sevColor),
+      div().text_size(11.5).text_color(t.dim).child(tab.ns ? `in ${tab.ns}` : "")],
+      [resolved ? chip(t, "resolved", t.ansi2) : div().text_size(11.5).text_color(t.dim).child(`${list.length} firing`)]))
+    .child(v_flex().id(`vigie-alert-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().pb(14)
+      .children(list.length ? list.map(instance) : [dimText(t, view.alerts ? "No details for this alert." : "Checking…")]));
+}
+
 /** `arn:aws:eks:eu-west-1:1:cluster/prod-main` → prod-main; `gke_acme_europe-west1_stg` → stg. */
 export function shortName(context) {
   if (context.includes("cluster/")) return context.split("cluster/").pop();

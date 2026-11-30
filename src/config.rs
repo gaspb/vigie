@@ -135,6 +135,9 @@ pub struct Endpoint {
     pub path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub https: bool,
+    /// Always through a port-forward to one of its pods: the API server can't reach it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward: bool,
     /// Loki's names for the namespace and pod labels, when they aren't `namespace` and `pod`
     /// (`k8s_namespace_name` and `k8s_pod_name` when OpenTelemetry ships the logs).
     #[serde(default, skip_serializing_if = "Option::is_none")]

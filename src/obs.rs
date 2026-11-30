@@ -70,7 +70,7 @@ pub async fn get(client: &kube::Client, ep: &Endpoint, path: &str) -> Result<Str
             .await
             .with_context(|| format!("{svc} did not answer in 30s (port-forward)"))?
     };
-    if !ep.https && forward::known(svc) {
+    if !ep.https && (ep.forward || forward::known(svc)) {
         return forward().await;
     }
     let full = format!("{}{rel}", proxy_path(svc, ep.https)?);

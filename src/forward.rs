@@ -1,6 +1,7 @@
 //! When the API server cannot reach a service (a NetworkPolicy that only lets pods in, say), a
 //! port-forward to one of its ready pods: it goes through the kubelet, inside the pod's network, so
-//! the policy doesn't apply. One HTTP/1 request over it, then it closes.
+//! the policy doesn't apply. Connections stay open and are reused (a dashboard runs dozens of
+//! queries), at most POOL at once per service; which pod a service leads to is kept for a minute.
 
 use crate::kube::explain;
 use anyhow::{Context, Result, bail};
@@ -11,8 +12,9 @@ use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::Api;
 use kube::api::ListParams;
-use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// The services (`ns/name:port`) that only answered through a port-forward, so later requests
 /// skip the API server's proxy.
@@ -86,9 +88,51 @@ async fn target(client: &kube::Client, service: &str) -> Result<(String, String,
     ))
 }
 
-/// GET `path` (with its query) on one of the service's pods.
-pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<String> {
-    let (ns, pod, port) = target(client, service).await?;
+const POOL: usize = 6;
+const IDLE: Duration = Duration::from_secs(50);
+const TARGET_FOR: Duration = Duration::from_secs(60);
+
+type Target = (String, String, u16);
+
+struct Conn {
+    sender: hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+    pf: kube::api::Portforwarder,
+    last: Instant,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.pf.abort();
+    }
+}
+
+static TARGETS: LazyLock<Mutex<HashMap<String, (Instant, Target)>>> =
+    LazyLock::new(Default::default);
+static IDLE_CONNS: LazyLock<Mutex<HashMap<String, Vec<Conn>>>> = LazyLock::new(Default::default);
+static SLOTS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+    LazyLock::new(Default::default);
+
+async fn cached_target(client: &kube::Client, service: &str) -> Result<Target> {
+    if let Some((at, t)) = TARGETS.lock().unwrap().get(service)
+        && at.elapsed() < TARGET_FOR
+    {
+        return Ok(t.clone());
+    }
+    let t = target(client, service).await?;
+    TARGETS
+        .lock()
+        .unwrap()
+        .insert(service.into(), (Instant::now(), t.clone()));
+    Ok(t)
+}
+
+fn forget(service: &str) {
+    TARGETS.lock().unwrap().remove(service);
+    IDLE_CONNS.lock().unwrap().remove(service);
+}
+
+async fn open(client: &kube::Client, service: &str) -> Result<Conn> {
+    let (ns, pod, port) = cached_target(client, service).await?;
     let mut pf = Api::<Pod>::namespaced(client.clone(), &ns)
         .portforward(&pod, &[port])
         .await
@@ -96,19 +140,78 @@ pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<Str
     let stream = pf
         .take_stream(port)
         .context("port-forward gave no stream")?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(conn);
+    Ok(Conn {
+        sender,
+        pf,
+        last: Instant::now(),
+    })
+}
+
+fn idle(service: &str) -> Option<Conn> {
+    let mut all = IDLE_CONNS.lock().unwrap();
+    let list = all.get_mut(service)?;
+    while let Some(c) = list.pop() {
+        if c.last.elapsed() < IDLE && !c.sender.is_closed() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+async fn send(conn: &mut Conn, path: &str) -> Result<(http::StatusCode, String)> {
+    conn.sender.ready().await?;
     let req = http::Request::get(path)
         .header(http::header::HOST, "localhost")
         .body(Empty::<Bytes>::new())?;
-    let res = sender.send_request(req).await?;
+    let res = conn.sender.send_request(req).await?;
     let status = res.status();
     let body = res.into_body().collect().await?.to_bytes();
-    pf.abort();
-    let text = String::from_utf8_lossy(&body).into_owned();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// GET `path` (with its query) on one of the service's pods.
+pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<String> {
+    let slots = SLOTS
+        .lock()
+        .unwrap()
+        .entry(service.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(POOL)))
+        .clone();
+    let _slot = slots.acquire_owned().await?;
+    // A reused connection may have closed meanwhile, or its pod gone: one more try, afresh.
+    let reused = idle(service);
+    let fresh = reused.is_none();
+    let mut conn = match reused {
+        Some(c) => c,
+        None => open(client, service).await?,
+    };
+    let answer = match send(&mut conn, path).await {
+        Ok(a) => a,
+        Err(_) if !fresh => {
+            forget(service);
+            conn = open(client, service).await?;
+            send(&mut conn, path).await?
+        }
+        Err(e) => {
+            forget(service);
+            return Err(e);
+        }
+    };
+    let (status, text) = answer;
+    conn.last = Instant::now();
+    if !conn.sender.is_closed() {
+        IDLE_CONNS
+            .lock()
+            .unwrap()
+            .entry(service.to_string())
+            .or_default()
+            .push(conn);
+    }
     if !status.is_success() {
         bail!(
-            "{ns}/{pod}:{port} answered {status}: {}",
+            "{service} answered {status}: {}",
             text.chars().take(300).collect::<String>()
         );
     }
