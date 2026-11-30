@@ -523,6 +523,14 @@ function tableView(id, table, t) {
     .when((table.total ?? rows.length) > rows.length, (e) => e.child(div().pt(3).text_color(t.dim).child(`${rows.length} of ${table.total} rows`)));
 }
 
+/** A text panel: its Markdown (links open in the browser) or HTML, as Grafana shows it. */
+function textCard(id, meta, t, width) {
+  const body = meta.mode === "html" ? TextView.html(`${id}-t`, meta.content ?? "") : TextView.markdown(`${id}-t`, meta.content ?? "");
+  return v_flex().id(id).w(width).flex_none().max_h(480).p(12).gap(6).rounded(8).border_1().border_color(t.border).overflow_y_scroll()
+    .when(Boolean(meta.title), (e) => e.child(div().text_size(12).font_semibold().child(meta.title)))
+    .child(div().text_size(12.5).child(body.selectable(true)));
+}
+
 function panelCard(id, meta, p, t, width) {
   const title = meta.title || "untitled";
   const card = v_flex().id(id).w(width).flex_none().h(PANEL_ROW - 12).p(10).gap(6).rounded(8).border_1().border_color(t.border).overflow_hidden();
@@ -545,17 +553,25 @@ export function dashboardBody(view, tab, t) {
   const ctx = tab.ctx;
   const about = ctx ? `${ctx.kind ? `${ctx.kind} ${ctx.name} · ` : ""}${ctx.namespace ?? ""}` : "every namespace";
   const panels = tab.layout ?? [];
+  // Two charts a row; a text panel (Markdown, links) takes a row of its own.
   const rows = [];
-  for (let i = 0; i < panels.length; i += 2) rows.push(panels.slice(i, i + 2));
+  for (const m of panels) {
+    const last = rows.at(-1);
+    if (m.kind !== "text" && last && last.length < 2 && last[0].kind !== "text") last.push(m);
+    else rows.push([m]);
+  }
   // Cards are drawn with paths, so a whole dashboard is cheap to draw; its panels load top first.
   const width = Math.max(320, tab.width ?? 900), card = Math.floor((width - 24 - 10 - 12) / 2);
-  tab.wanted = panels.map((m) => m.index);
+  const charts = panels.filter((m) => m.kind !== "text");
+  tab.wanted = charts.map((m) => m.index);
   const list = v_flex().id(`vigie-db-${tab.id}`).size_full().overflow_y_scroll().gap(10).pb(12)
     .children(rows.map((pair, r) => h_flex().id(`vigie-db-row-${tab.id}-${r}`).px(12).gap(10).items_start()
-      .children(pair.map((m) => panelCard(`vigie-db-${tab.id}-${m.index}`, m, tab.data?.[m.index], t, card)))));
+      .children(pair.map((m) => (m.kind === "text"
+        ? textCard(`vigie-db-${tab.id}-${m.index}`, m, t, width - 24 - 12)
+        : panelCard(`vigie-db-${tab.id}-${m.index}`, m, tab.data?.[m.index], t, card))))));
   return v_flex().size_full().min_h(0)
     .child(toolbar(t, [div().font_semibold().truncate().child(tab.title), div().text_size(11.5).text_color(t.dim).child(about)], [
-      div().text_size(11).text_color(t.dim).child(panels.length ? `${Object.keys(tab.data ?? {}).length}/${panels.length} panels` : ""),
+      div().text_size(11).text_color(t.dim).child(charts.length ? `${Object.keys(tab.data ?? {}).length}/${charts.length} panels` : ""),
       seg(`vigie-db-range-${tab.id}`, t, RANGES, tab.range, (r, cx) => { tab.range = r; view.loadDashboard(tab, cx); }),
       view.button(`vigie-db-reload-${tab.id}`, "↻", (cx) => view.loadDashboard(tab, cx), { t }),
     ]))

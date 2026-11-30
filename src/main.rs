@@ -1217,7 +1217,40 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 if let Some(e) = p["error"].as_str() {
                     println!("    ✗ {e}");
                 }
+                if let Some(text) = p["content"].as_str() {
+                    for l in text.lines() {
+                        println!("    {l}");
+                    }
+                    continue;
+                }
                 let series = p["series"].as_array().cloned().unwrap_or_default();
+                if let Some(t) = p["table"].as_object()
+                    && series.is_empty()
+                {
+                    let mut rows = vec![
+                        t["columns"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|c| c.as_str().unwrap_or("").to_string())
+                            .collect::<Vec<_>>(),
+                    ];
+                    for r in t["rows"].as_array().into_iter().flatten() {
+                        rows.push(
+                            r.as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|v| {
+                                    v.as_str()
+                                        .map(String::from)
+                                        .unwrap_or_else(|| v.to_string())
+                                })
+                                .collect(),
+                        );
+                    }
+                    table(&rows);
+                    continue;
+                }
                 if series.is_empty() && p["error"].is_null() {
                     println!("    no data");
                 }

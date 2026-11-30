@@ -911,6 +911,9 @@ async fn panel(
     let Some(p) = d.panels.get(index) else {
         return json!({ "index": index, "error": "no such panel" });
     };
+    if let Some(text) = dashboards::text_panel(index, p) {
+        return text;
+    }
     let to = crate::kube::now() * 1000;
     let from = to - range * 1000;
     let jobs = p.queries.iter().map(|q| {

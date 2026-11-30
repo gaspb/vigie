@@ -45,6 +45,11 @@ pub struct Panel {
     pub queries: Vec<Query>,
     #[serde(skip)]
     pub datasource: Value,
+    /// A text panel's Markdown or HTML (`mode`): nothing to run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -67,6 +72,20 @@ fn panels(list: &Value, out: &mut Vec<Panel>, every: bool) {
     for p in list.as_array().into_iter().flatten() {
         if p["type"] == "row" {
             panels(&p["panels"], out, every);
+            continue;
+        }
+        if p["type"] == "text" {
+            if let Some(content) = s(&p["options"]["content"]).or_else(|| s(&p["content"])) {
+                out.push(Panel {
+                    title: s(&p["title"]).unwrap_or_default(),
+                    kind: "text".into(),
+                    unit: None,
+                    queries: vec![],
+                    datasource: Value::Null,
+                    content: Some(content),
+                    mode: s(&p["options"]["mode"]).or_else(|| s(&p["mode"])),
+                });
+            }
             continue;
         }
         let loki = |t: &Value| {
@@ -145,6 +164,8 @@ fn panels(list: &Value, out: &mut Vec<Panel>, every: bool) {
             unit: s(&p["fieldConfig"]["defaults"]["unit"]).or_else(|| s(&p["yaxes"][0]["format"])),
             queries,
             datasource: p["datasource"].clone(),
+            content: None,
+            mode: None,
         });
     }
 }
@@ -450,6 +471,9 @@ async fn panel(
     let Some(p) = d.panels.get(index) else {
         return json!({ "index": index, "error": "no such panel" });
     };
+    if let Some(text) = text_panel(index, p) {
+        return text;
+    }
     let jobs = p.queries.iter().map(|q| async move {
         let expr = expand(&q.expr, d, vars, range, step);
         (
@@ -484,13 +508,20 @@ async fn panel(
     })
 }
 
+/// A text panel as it is (nothing to run).
+pub fn text_panel(index: usize, p: &Panel) -> Option<Value> {
+    p.content.as_ref().map(|c| {
+        json!({ "index": index, "title": p.title, "kind": "text", "content": c, "mode": p.mode, "series": [] })
+    })
+}
+
 /// The dashboard's panels without running them: what to lay out before the data comes.
 pub fn layout(d: &Dashboard) -> Value {
     let panels: Vec<Value> = d
         .panels
         .iter()
         .enumerate()
-        .map(|(index, p)| json!({ "index": index, "title": p.title, "kind": p.kind, "unit": p.unit }))
+        .map(|(index, p)| json!({ "index": index, "title": p.title, "kind": p.kind, "unit": p.unit, "content": p.content, "mode": p.mode }))
         .collect();
     json!({ "id": d.id, "title": d.title, "scope": d.scope, "panels": panels })
 }
