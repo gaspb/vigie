@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Clusters",
+  "focusable": true,
+  "palette": [
+    { "title": "Clusters", "command": "tab.new", "args": { "mod": "vigie", "name": "Clusters" }, "words": "vigie kubernetes k8s cluster argo argocd pods logs metrics prometheus loki deploy" }
+  ]
+}

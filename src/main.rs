@@ -1,0 +1,1035 @@
+mod argo;
+mod config;
+mod discover;
+mod kube;
+mod obs;
+mod panel;
+mod repo;
+mod serve;
+mod update;
+mod why;
+mod workloads;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+
+#[derive(Parser)]
+#[command(
+    name = "vigie",
+    version,
+    about = "Your Kubernetes clusters, Argo CD apps, metrics and logs: for you in herdr, for your agents in the terminal"
+)]
+struct Cli {
+    /// The cluster (as named with `vigie add`); defaults to the only one, or `default` in the file.
+    #[arg(short, long, global = true, env = "VIGIE_CLUSTER")]
+    cluster: Option<String>,
+    /// Print JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Print a guide for agents.
+    #[arg(long)]
+    skill: bool,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Your kubeconfig's contexts (✓ = added).
+    Contexts,
+    /// Add a cluster: its kubeconfig context, then discovery (Argo CD, metrics, logs).
+    Add {
+        name: String,
+        /// The context (default: the one named like NAME, or containing it).
+        #[arg(long)]
+        context: Option<String>,
+        /// local, dev, test, stg, prod… (default: guessed from the context's name). Actions on prod need its name typed.
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        kubeconfig: Option<String>,
+    },
+    /// Remove a cluster.
+    Rm { name: String },
+    /// Look again for Argo CD, metrics and logs in a cluster.
+    Discover { name: Option<String> },
+    /// The clusters you added, and what they have.
+    Ls,
+    /// What needs a look: problem pods and workloads, recent warnings, apps not synced or healthy.
+    Status {
+        /// Only these namespaces (comma-separated).
+        #[arg(short, long)]
+        namespace: Option<String>,
+    },
+    /// Argo CD apps; this repo's first (by git remote, image or name).
+    Apps {
+        /// Only this repo's.
+        #[arg(long)]
+        mine: bool,
+    },
+    /// One Argo CD app: status, resources, history.
+    App { name: String },
+    /// Deployments, StatefulSets, DaemonSets and CronJobs.
+    Workloads {
+        #[arg(short, long)]
+        namespace: Option<String>,
+    },
+    /// Pods (problems first).
+    Pods {
+        #[arg(short, long)]
+        namespace: Option<String>,
+        /// A label selector, like app=api.
+        #[arg(short = 'l', long)]
+        selector: Option<String>,
+    },
+    /// Logs of a pod, a workload (deploy/api) or an app's workloads, merged in time order.
+    Logs {
+        /// pod name, kind/name (deploy/api, sts/db) or an Argo CD app.
+        target: String,
+        #[arg(short, long)]
+        namespace: Option<String>,
+        /// Like 15m, 2h.
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        tail: i64,
+        /// Only lines containing this (case-insensitive).
+        #[arg(long)]
+        grep: Option<String>,
+        /// The container's logs from before its last restart.
+        #[arg(short, long)]
+        previous: bool,
+        #[arg(long)]
+        container: Option<String>,
+        /// From the log backend (Loki, VictoriaLogs) instead of the pods: history, and pods gone.
+        #[arg(long)]
+        history: bool,
+    },
+    /// Recent events (warnings only with -w).
+    Events {
+        #[arg(short, long)]
+        namespace: Option<String>,
+        /// About this object (and what's named after it: its pods).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        warnings: bool,
+        #[arg(long, default_value = "1h")]
+        since: String,
+    },
+    /// A PromQL query: the last value of each series, or the points with --json.
+    Promql {
+        query: String,
+        #[arg(long, default_value = "1h")]
+        since: String,
+    },
+    /// A LogQL (Loki) or LogsQL (VictoriaLogs) query, newest last.
+    Logql {
+        query: String,
+        #[arg(long, default_value = "1h")]
+        since: String,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// What's wrong with an app or a workload (deploy/api -n ns): status, failing pods, their last logs, warnings.
+    Why {
+        target: String,
+        #[arg(short, long)]
+        namespace: Option<String>,
+    },
+    /// Ask Argo CD to compare an app with git again.
+    Refresh {
+        app: String,
+        #[arg(long)]
+        hard: bool,
+    },
+    /// Sync an Argo CD app. On prod, --confirm <cluster> (only when the user asked for it).
+    Sync {
+        app: String,
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Restart a workload's pods (rollout restart). On prod, --confirm <cluster>.
+    Restart {
+        target: String,
+        #[arg(short, long)]
+        namespace: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// The engine behind the herdr panel.
+    Serve {
+        /// Start it in the background if it isn't running; print {url, token}.
+        #[arg(long)]
+        ensure: bool,
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Install the herdr panel and vigie's name and icon in herdr.
+    Setup { what: String },
+    /// Where the config file is.
+    Path,
+    /// Update vigie (the panel and the engine follow).
+    Update,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if !matches!(cli.cmd, Some(Cmd::Serve { .. })) {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if let Err(e) = run(cli) {
+        eprintln!("vigie: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// Columns, padded; the last one isn't.
+fn table(rows: &[Vec<String>]) {
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..n)
+        .map(|i| {
+            rows.iter()
+                .filter_map(|r| r.get(i))
+                .map(|c| c.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for r in rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i + 1 == r.len() {
+                    c.clone()
+                } else {
+                    format!("{c:<w$}", w = widths[i])
+                }
+            })
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if cli.skill {
+        print!("{}", include_str!("skill.md"));
+        return Ok(());
+    }
+    let Some(cmd) = cli.cmd else {
+        let cfg = config::load()?;
+        if cfg.clusters.is_empty() {
+            println!(
+                "No cluster yet. `vigie contexts` lists your kubeconfig's; `vigie add <name>` adds one."
+            );
+            return Ok(());
+        }
+        return run(Cli {
+            cmd: Some(Cmd::Status { namespace: None }),
+            ..cli
+        });
+    };
+    match cmd {
+        Cmd::Serve { ensure, stop } => {
+            if stop {
+                println!(
+                    "{}",
+                    if serve::stop() {
+                        "stopped"
+                    } else {
+                        "not running"
+                    }
+                );
+                Ok(())
+            } else if ensure {
+                serve::ensure()
+            } else {
+                serve::run()
+            }
+        }
+        Cmd::Setup { what } => match what.as_str() {
+            "herdr" => panel::setup(),
+            other => bail!("vigie setup {other}: only `herdr` is known"),
+        },
+        Cmd::Path => {
+            println!("{}", config::path().display());
+            Ok(())
+        }
+        Cmd::Update => update::run(),
+        Cmd::Contexts => {
+            let cfg = config::load()?;
+            let list = kube::contexts(None)?;
+            if cli.json {
+                return print_json(&list);
+            }
+            let mut rows = vec![vec![
+                "".into(),
+                "CONTEXT".into(),
+                "ADDED AS".into(),
+                "SERVER".into(),
+            ]];
+            for c in list {
+                let added = cfg
+                    .clusters
+                    .iter()
+                    .find(|(_, x)| x.context == c.name)
+                    .map(|(n, _)| n.clone());
+                rows.push(vec![
+                    if added.is_some() {
+                        "✓".into()
+                    } else if c.current {
+                        "*".into()
+                    } else {
+                        "".into()
+                    },
+                    c.name,
+                    added.unwrap_or_default(),
+                    c.server.unwrap_or_default(),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        other => tokio::runtime::Runtime::new()?.block_on(run_async(other, cli.cluster, cli.json)),
+    }
+}
+
+async fn client(cluster: Option<&str>) -> Result<(String, config::Cluster, ::kube::Client)> {
+    let cfg = config::load()?;
+    let (name, c) = cfg.pick(cluster)?;
+    let client = kube::client(&c).await?;
+    Ok((name, c, client))
+}
+
+fn health_mark(s: &str) -> &'static str {
+    match s {
+        "Healthy" | "Synced" | "Running" | "Succeeded" => "✓",
+        "Progressing" | "Pending" | "OutOfSync" | "Suspended" => "~",
+        _ => "✗",
+    }
+}
+
+fn guard(name: &str, c: &config::Cluster, confirm: Option<&str>) -> Result<()> {
+    if c.prod() && confirm != Some(name) {
+        bail!("{name} is prod: add --confirm {name} (only if the user asked for this)");
+    }
+    Ok(())
+}
+
+async fn resolve_logs(
+    client: &::kube::Client,
+    target: &str,
+    ns: Option<&str>,
+) -> Result<(String, Vec<workloads::PodInfo>, Option<(String, String)>)> {
+    if let Some((kind, name)) = workloads::parse_kind(target) {
+        let ns = ns.context("-n <namespace> is needed with kind/name")?;
+        if kind == "Pod" {
+            let pods = workloads::pods(client, Some(ns), None)
+                .await?
+                .into_iter()
+                .filter(|p| p.name == name)
+                .collect();
+            return Ok((ns.into(), pods, None));
+        }
+        let w = workloads::workload(client, kind, ns, name).await?;
+        return Ok((
+            ns.into(),
+            workloads::workload_pods(client, &w).await?,
+            Some((kind.into(), name.into())),
+        ));
+    }
+    if let Some(ns) = ns {
+        let pods: Vec<_> = workloads::pods(client, Some(ns), None)
+            .await?
+            .into_iter()
+            .filter(|p| p.name == target)
+            .collect();
+        if !pods.is_empty() {
+            return Ok((ns.into(), pods, None));
+        }
+    }
+    let (ans, app) = argo::find(client, target)
+        .await
+        .with_context(|| format!("{target} is neither a pod (with -n), kind/name, nor an app"))?;
+    let detail = argo::get(client, &ans, &app, None).await?;
+    let first = detail["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| {
+            ["Deployment", "StatefulSet", "DaemonSet"].contains(&r["kind"].as_str().unwrap_or(""))
+        })
+        .context("this app has no Deployment, StatefulSet or DaemonSet")?;
+    let (kind, wns, name) = (
+        first["kind"].as_str().unwrap(),
+        first["namespace"].as_str().unwrap_or(&ans),
+        first["name"].as_str().unwrap(),
+    );
+    let w = workloads::workload(client, kind, wns, name).await?;
+    Ok((
+        wns.into(),
+        workloads::workload_pods(client, &w).await?,
+        Some((kind.into(), name.into())),
+    ))
+}
+
+async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<()> {
+    let cluster = cluster.as_deref();
+    match cmd {
+        Cmd::Add {
+            name,
+            context,
+            stage,
+            kubeconfig,
+        } => {
+            let (c, found) = serve::add(
+                &name,
+                context.as_deref(),
+                stage.as_deref(),
+                kubeconfig.as_deref(),
+            )
+            .await?;
+            if json_out {
+                return print_json(
+                    &json!({ "cluster": serve::cluster_row(&name, &c), "notes": found.notes }),
+                );
+            }
+            println!("added {name} (context {}, stage {})", c.context, c.stage);
+            print_found(&c, &found);
+            Ok(())
+        }
+        Cmd::Rm { name } => {
+            let mut cfg = config::load()?;
+            if cfg.clusters.remove(&name).is_none() {
+                bail!("no cluster named {name}");
+            }
+            config::save(&cfg)?;
+            println!("removed {name}");
+            Ok(())
+        }
+        Cmd::Discover { name } => {
+            let (name, mut c, client) = client(name.as_deref().or(cluster)).await?;
+            let found = discover::discover(&client).await?;
+            serve::apply(&mut c, &found);
+            let mut cfg = config::load()?;
+            cfg.clusters.insert(name.clone(), c.clone());
+            config::save(&cfg)?;
+            if json_out {
+                return print_json(
+                    &json!({ "cluster": serve::cluster_row(&name, &c), "notes": found.notes }),
+                );
+            }
+            println!("{name}:");
+            print_found(&c, &found);
+            Ok(())
+        }
+        Cmd::Ls => {
+            let cfg = config::load()?;
+            if json_out {
+                return print_json(
+                    &cfg.clusters
+                        .iter()
+                        .map(|(n, c)| serve::cluster_row(n, c))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let mut rows = vec![vec![
+                "NAME".into(),
+                "STAGE".into(),
+                "CONTEXT".into(),
+                "ARGO CD".into(),
+                "METRICS".into(),
+                "LOGS".into(),
+            ]];
+            for (n, c) in &cfg.clusters {
+                rows.push(vec![
+                    n.clone(),
+                    c.stage.clone(),
+                    c.context.clone(),
+                    if c.argocd.is_some() {
+                        "✓".into()
+                    } else {
+                        "-".into()
+                    },
+                    c.metrics.as_ref().map_or("-".into(), |m| m.kind.clone()),
+                    c.logs
+                        .as_ref()
+                        .map_or("pods only".into(), |m| m.kind.clone()),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Status { namespace } => {
+            let (name, c, client) = client(cluster).await?;
+            let focus: Option<Vec<String>> =
+                namespace.map(|n| n.split(',').map(String::from).collect());
+            let mut out = workloads::overview(&client, focus.as_deref()).await?;
+            let here = repo::at(&std::env::current_dir()?);
+            if c.argocd.is_some() {
+                out["apps"] = json!(argo::list(&client, Some(&here)).await.unwrap_or_default());
+            }
+            if json_out {
+                return print_json(&out);
+            }
+            let nodes = out["nodes"].as_array().cloned().unwrap_or_default();
+            let ready = nodes.iter().filter(|n| n["ready"] == true).count();
+            println!(
+                "{name} ({}) · {ready}/{} nodes ready · {} workloads · {} pods",
+                c.stage,
+                nodes.len(),
+                out["workloads"],
+                out["pods"]
+            );
+            for n in nodes
+                .iter()
+                .filter(|n| n["problems"].as_array().is_some_and(|p| !p.is_empty()))
+            {
+                println!(
+                    "  ✗ node {}: {}",
+                    n["name"].as_str().unwrap_or(""),
+                    n["problems"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            let apps = out["apps"].as_array().cloned().unwrap_or_default();
+            let bad_apps: Vec<_> = apps
+                .iter()
+                .filter(|a| a["sync"] != "Synced" || a["health"] != "Healthy")
+                .collect();
+            if !apps.is_empty() {
+                println!(
+                    "\nArgo CD: {} apps, {} not synced and healthy",
+                    apps.len(),
+                    bad_apps.len()
+                );
+                for a in bad_apps {
+                    println!(
+                        "  {} {}  {} · {}{}",
+                        health_mark(a["health"].as_str().unwrap_or("")),
+                        a["name"].as_str().unwrap_or(""),
+                        a["sync"].as_str().unwrap_or(""),
+                        a["health"].as_str().unwrap_or(""),
+                        if a["ours"].is_null() {
+                            ""
+                        } else {
+                            "  (this repo)"
+                        }
+                    );
+                }
+            }
+            let ws = out["problem_workloads"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !ws.is_empty() {
+                println!("\nWorkloads:");
+                for w in ws {
+                    println!(
+                        "  ✗ {}/{} -n {}: {}",
+                        w["kind"].as_str().unwrap_or(""),
+                        w["name"].as_str().unwrap_or(""),
+                        w["namespace"].as_str().unwrap_or(""),
+                        w["problems"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    );
+                }
+            }
+            let ps = out["problem_pods"].as_array().cloned().unwrap_or_default();
+            if !ps.is_empty() {
+                println!("\nPods:");
+                for p in ps.iter().take(30) {
+                    println!(
+                        "  ✗ {} -n {}: {}",
+                        p["name"].as_str().unwrap_or(""),
+                        p["namespace"].as_str().unwrap_or(""),
+                        p["problem"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            let ev = out["warnings"].as_array().cloned().unwrap_or_default();
+            if !ev.is_empty() {
+                println!("\nWarnings (last hour):");
+                for e in ev.iter().take(10) {
+                    println!(
+                        "  ! {} ago  {} -n {}  {}: {}",
+                        e["age"].as_str().unwrap_or(""),
+                        e["object"].as_str().unwrap_or(""),
+                        e["namespace"].as_str().unwrap_or(""),
+                        e["reason"].as_str().unwrap_or(""),
+                        e["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::Apps { mine } => {
+            let (_, _, client) = client(cluster).await?;
+            let here = repo::at(&std::env::current_dir()?);
+            let apps: Vec<_> = argo::list(&client, Some(&here))
+                .await?
+                .into_iter()
+                .filter(|a| !mine || a.ours.is_some())
+                .collect();
+            if json_out {
+                return print_json(&apps);
+            }
+            let mut rows = vec![vec![
+                "".into(),
+                "APP".into(),
+                "SYNC".into(),
+                "HEALTH".into(),
+                "REVISION".into(),
+                "SOURCE".into(),
+                "".into(),
+            ]];
+            for a in apps {
+                rows.push(vec![
+                    health_mark(&a.health).into(),
+                    a.name,
+                    a.sync,
+                    a.health,
+                    a.revision
+                        .map(|r| r.chars().take(8).collect())
+                        .unwrap_or_default(),
+                    format!(
+                        "{}{}",
+                        a.sources.first().cloned().unwrap_or_default(),
+                        a.path.map(|p| format!(" {p}")).unwrap_or_default()
+                    ),
+                    a.ours
+                        .map(|o| format!("this repo ({o})"))
+                        .unwrap_or_default(),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::App { name } => {
+            let (_, _, client) = client(cluster).await?;
+            let (ns, n) = argo::find(&client, &name).await?;
+            let here = repo::at(&std::env::current_dir()?);
+            let d = argo::get(&client, &ns, &n, Some(&here)).await?;
+            if json_out {
+                return print_json(&d);
+            }
+            let a = &d["app"];
+            println!(
+                "{} · {} · {}",
+                n,
+                a["sync"].as_str().unwrap_or(""),
+                a["health"].as_str().unwrap_or("")
+            );
+            println!(
+                "  source: {} {} @ {}",
+                a["sources"][0].as_str().unwrap_or(""),
+                a["path"].as_str().unwrap_or(""),
+                a["target_revision"].as_str().unwrap_or("")
+            );
+            println!(
+                "  synced to {} · auto-sync {}",
+                a["revision"].as_str().unwrap_or("?"),
+                if a["auto_sync"] == true { "on" } else { "off" }
+            );
+            if let Some(op) = a["operation"].as_object() {
+                println!(
+                    "  last operation: {} {}",
+                    op["phase"].as_str().unwrap_or(""),
+                    op["message"].as_str().unwrap_or("")
+                );
+            }
+            println!();
+            let mut rows = vec![vec![
+                "".into(),
+                "KIND".into(),
+                "NAME".into(),
+                "NAMESPACE".into(),
+                "SYNC".into(),
+                "HEALTH".into(),
+            ]];
+            for r in d["resources"].as_array().into_iter().flatten() {
+                rows.push(vec![
+                    health_mark(r["health"].as_str().unwrap_or("Healthy")).into(),
+                    r["kind"].as_str().unwrap_or("").into(),
+                    r["name"].as_str().unwrap_or("").into(),
+                    r["namespace"].as_str().unwrap_or("").into(),
+                    r["status"].as_str().unwrap_or("").into(),
+                    format!(
+                        "{}{}",
+                        r["health"].as_str().unwrap_or(""),
+                        r["message"]
+                            .as_str()
+                            .map(|m| format!(": {m}"))
+                            .unwrap_or_default()
+                    ),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Workloads { namespace } => {
+            let (_, _, client) = client(cluster).await?;
+            let ws = workloads::workloads(&client, namespace.as_deref()).await?;
+            if json_out {
+                return print_json(&ws);
+            }
+            let mut rows = vec![vec![
+                "".into(),
+                "NAMESPACE".into(),
+                "KIND".into(),
+                "NAME".into(),
+                "READY".into(),
+                "AGE".into(),
+                "PROBLEMS".into(),
+            ]];
+            for w in ws {
+                rows.push(vec![
+                    if w.problems.is_empty() {
+                        "✓".into()
+                    } else {
+                        "✗".into()
+                    },
+                    w.namespace,
+                    w.kind.into(),
+                    w.name,
+                    if w.kind == "CronJob" {
+                        format!("{} active", w.ready)
+                    } else {
+                        format!("{}/{}", w.ready, w.desired)
+                    },
+                    w.age,
+                    w.problems.join("; "),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Pods {
+            namespace,
+            selector,
+        } => {
+            let (_, _, client) = client(cluster).await?;
+            let ps = workloads::pods(&client, namespace.as_deref(), selector.as_deref()).await?;
+            if json_out {
+                return print_json(&ps);
+            }
+            let mut rows = vec![vec![
+                "NAMESPACE".into(),
+                "POD".into(),
+                "READY".into(),
+                "STATUS".into(),
+                "RESTARTS".into(),
+                "AGE".into(),
+                "NODE".into(),
+                "PROBLEM".into(),
+            ]];
+            for p in ps {
+                rows.push(vec![
+                    p.namespace,
+                    p.name,
+                    p.ready,
+                    p.status,
+                    match p.last_restart {
+                        Some(a) => format!("{} ({a} ago)", p.restarts),
+                        None => p.restarts.to_string(),
+                    },
+                    p.age,
+                    p.node.unwrap_or_default(),
+                    p.problem.unwrap_or_default(),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Logs {
+            target,
+            namespace,
+            since,
+            tail,
+            grep,
+            previous,
+            container,
+            history,
+        } => {
+            let (_, c, client) = client(cluster).await?;
+            let since_s = since.as_deref().map(kube::parse_duration).transpose()?;
+            let (ns, pods, workload) = resolve_logs(&client, &target, namespace.as_deref()).await?;
+            if history {
+                let ep = c.logs.as_ref().context("no log backend in this cluster (vigie discover looks again); without --history, logs come from the pods")?;
+                let (kind, name) = workload.context("--history works on a workload or an app")?;
+                let sel = obs::Selector {
+                    namespace: ns,
+                    pod_re: obs::pod_regex(&kind, &name),
+                };
+                let q = obs::workload_log_query(ep, &sel, grep.as_deref());
+                let mut lines =
+                    obs::logs(&client, ep, &q, since_s.unwrap_or(3600), tail as usize).await?;
+                lines.reverse();
+                if json_out {
+                    return print_json(&lines);
+                }
+                for l in lines {
+                    let pod = l
+                        .labels
+                        .get("pod")
+                        .or(l.labels.get("kubernetes.pod_name"))
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("");
+                    println!("{pod}  {}", l.line);
+                }
+                return Ok(());
+            }
+            if pods.is_empty() {
+                bail!("no pod found for {target}");
+            }
+            let o = workloads::LogOpts {
+                since: since_s,
+                tail,
+                previous,
+                container,
+                grep,
+            };
+            let lines = workloads::logs(&client, &ns, &pods, &o).await?;
+            if json_out {
+                return print_json(&lines);
+            }
+            let several = pods.len() > 1 || pods.iter().any(|p| p.containers.len() > 1);
+            for l in lines {
+                if several {
+                    println!("{}/{}  {}", l.pod, l.container, l.line);
+                } else {
+                    println!("{}", l.line);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Events {
+            namespace,
+            name,
+            warnings,
+            since,
+        } => {
+            let (_, _, client) = client(cluster).await?;
+            let ev: Vec<_> = workloads::events(
+                &client,
+                namespace.as_deref(),
+                name.as_deref(),
+                kube::parse_duration(&since)?,
+            )
+            .await?
+            .into_iter()
+            .filter(|e| !warnings || e.warning)
+            .collect();
+            if json_out {
+                return print_json(&ev);
+            }
+            let mut rows = vec![vec![
+                "AGE".into(),
+                "".into(),
+                "NAMESPACE".into(),
+                "OBJECT".into(),
+                "REASON".into(),
+                "MESSAGE".into(),
+            ]];
+            for e in ev {
+                rows.push(vec![
+                    e.age,
+                    if e.warning { "!".into() } else { "".into() },
+                    e.namespace,
+                    e.object,
+                    format!(
+                        "{}{}",
+                        e.reason,
+                        if e.count > 1 {
+                            format!(" ×{}", e.count)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    e.message.lines().next().unwrap_or("").into(),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Promql { query, since } => {
+            let (_, c, client) = client(cluster).await?;
+            let ep = c
+                .metrics
+                .as_ref()
+                .context("no metrics backend in this cluster (`vigie discover` looks again)")?;
+            let series =
+                obs::range(&client, ep, &query, kube::parse_duration(&since)?, None).await?;
+            if json_out {
+                return print_json(&series);
+            }
+            if series.is_empty() {
+                println!("no data");
+            }
+            for s in series {
+                let labels: Vec<String> = s
+                    .labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                    .collect();
+                let last = s.points.last().map(|p| p.1);
+                let (min, max) = s
+                    .points
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+                println!(
+                    "{{{}}}  last {}  min {}  max {}  ({} points)",
+                    labels.join(", "),
+                    last.map_or("-".into(), fmt_num),
+                    fmt_num(min),
+                    fmt_num(max),
+                    s.points.len()
+                );
+            }
+            Ok(())
+        }
+        Cmd::Logql {
+            query,
+            since,
+            limit,
+        } => {
+            let (_, c, client) = client(cluster).await?;
+            let ep = c
+                .logs
+                .as_ref()
+                .context("no log backend in this cluster (`vigie discover` looks again)")?;
+            let mut lines =
+                obs::logs(&client, ep, &query, kube::parse_duration(&since)?, limit).await?;
+            lines.reverse();
+            if json_out {
+                return print_json(&lines);
+            }
+            for l in lines {
+                println!("{}", l.line);
+            }
+            Ok(())
+        }
+        Cmd::Why { target, namespace } => {
+            let (_, _, client) = client(cluster).await?;
+            let report = match workloads::parse_kind(&target) {
+                Some((kind, name)) => {
+                    why::workload(
+                        &client,
+                        kind,
+                        namespace
+                            .as_deref()
+                            .context("-n <namespace> is needed with kind/name")?,
+                        name,
+                    )
+                    .await?
+                }
+                None => {
+                    let (ns, n) = argo::find(&client, &target).await?;
+                    why::app(&client, &ns, &n).await?
+                }
+            };
+            if json_out {
+                return print_json(&report);
+            }
+            print!("{}", report.text());
+            Ok(())
+        }
+        Cmd::Refresh { app, hard } => {
+            let (_, _, client) = client(cluster).await?;
+            let (ns, n) = argo::find(&client, &app).await?;
+            argo::refresh(&client, &ns, &n, hard).await?;
+            println!("asked Argo CD to refresh {n}");
+            Ok(())
+        }
+        Cmd::Sync {
+            app,
+            prune,
+            confirm,
+        } => {
+            let (name, c, client) = client(cluster).await?;
+            guard(&name, &c, confirm.as_deref())?;
+            let (ns, n) = argo::find(&client, &app).await?;
+            argo::sync(&client, &ns, &n, prune).await?;
+            println!("sync of {n} started (`vigie app {n}` follows it)");
+            Ok(())
+        }
+        Cmd::Restart {
+            target,
+            namespace,
+            confirm,
+        } => {
+            let (name, c, client) = client(cluster).await?;
+            guard(&name, &c, confirm.as_deref())?;
+            let (kind, w) = workloads::parse_kind(&target)
+                .context("restart takes kind/name: deploy/api, sts/db, ds/agent")?;
+            workloads::restart(&client, kind, &namespace, w).await?;
+            println!("restarting {kind}/{w}");
+            Ok(())
+        }
+        Cmd::Contexts | Cmd::Serve { .. } | Cmd::Setup { .. } | Cmd::Path | Cmd::Update => {
+            unreachable!()
+        }
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1e9 {
+        format!("{:.2}G", v / 1e9)
+    } else if a >= 1e6 {
+        format!("{:.2}M", v / 1e6)
+    } else if a >= 1e3 {
+        format!("{:.2}k", v / 1e3)
+    } else if a >= 1.0 || a == 0.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
+fn print_found(c: &config::Cluster, f: &discover::Found) {
+    match &c.argocd {
+        Some(a) => println!("  Argo CD   ✓ apps in {}", a.namespaces.join(", ")),
+        None => println!("  Argo CD   -"),
+    }
+    match &c.metrics {
+        Some(m) => println!("  metrics   ✓ {}", m.describe()),
+        None => println!("  metrics   -"),
+    }
+    match &c.logs {
+        Some(m) => println!("  logs      ✓ {}", m.describe()),
+        None => println!("  logs      from the pods (no Loki or VictoriaLogs found)"),
+    }
+    let misses: Vec<_> = f
+        .notes
+        .iter()
+        .filter(|n| !n.contains("doesn't answer") || c.metrics.is_none() || c.logs.is_none())
+        .collect();
+    for n in misses {
+        println!("  · {n}");
+    }
+}

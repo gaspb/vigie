@@ -1,0 +1,25 @@
+# vigie: the user's Kubernetes clusters, Argo CD apps, metrics and logs
+
+The user's clusters are added to vigie (`vigie ls`). Use vigie before kubectl: it picks the
+right context, knows where Prometheus and Loki are, and puts what's wrong first.
+
+- `vigie ls` · the clusters (name, stage, what each has). `-c <cluster>` picks one when there are several.
+- `vigie status [-n ns,ns]` · what needs a look: nodes, failing pods and workloads, recent warnings, apps not synced or healthy.
+- `vigie apps [--mine]` · Argo CD apps; the ones from the repo you're in come first (`--mine`: only those).
+- `vigie why <app>` or `vigie why deploy/api -n ns` · start here for "why is X broken": Argo CD's status, failing
+  pods, their last log lines (before the last crash), warnings. Then dig in with the rest.
+- `vigie app <app>` · resources, sync and health of each, last operation.
+- `vigie workloads [-n ns]`, `vigie pods [-n ns] [-l app=api]`, `vigie events [-n ns] [--name api] [-w]`
+- `vigie logs <app | deploy/api -n ns | pod -n ns> [--since 15m] [--grep error] [--previous] [--history]` ·
+  live from the pods; `--history` from Loki or VictoriaLogs (older lines, pods that are gone).
+- `vigie promql '<query>' [--since 1h]` · last/min/max per series (`--json` for the points).
+  Containers: `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` (labels namespace, pod, container).
+- `vigie logql '<query>' [--since 1h]` · the log backend's language (LogQL for Loki, LogsQL for VictoriaLogs).
+- `--json` on any command gives structured output.
+
+Changing things: `vigie refresh <app>` (harmless: Argo CD compares with git again). `vigie sync <app>` and
+`vigie restart deploy/x -n ns` change the cluster: do them only when the user asked. On a prod cluster they need
+`--confirm <cluster>`; never add it on your own, ask the user first.
+
+Never print or copy secrets' values. `vigie add <name>` adds a cluster from the user's kubeconfig (`vigie contexts`
+lists them) and discovers what it has; `vigie discover` looks again.
