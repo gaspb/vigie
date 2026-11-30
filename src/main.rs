@@ -1,3 +1,4 @@
+mod alerts;
 mod argo;
 mod config;
 mod dashboards;
@@ -148,6 +149,8 @@ enum Cmd {
         #[arg(short, long)]
         namespace: Option<String>,
     },
+    /// What alerts in herdr right now (by `[alerts]` in the config): problems that started, firing Prometheus alerts.
+    Alerts,
     /// The cluster's Grafana dashboards (from ConfigMaps labelled grafana_dashboard, or grafana-operator).
     Dashboards {
         /// Only those about a workload or a pod.
@@ -994,6 +997,46 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 return print_json(&report);
             }
             print!("{}", report.text());
+            Ok(())
+        }
+        Cmd::Alerts => {
+            let cfg = config::load()?;
+            let here = repo::at(&std::env::current_dir()?);
+            let mut all = vec![];
+            for (name, c) in cfg
+                .clusters
+                .iter()
+                .filter(|(n, c)| c.alerts != Some(false) && cluster.is_none_or(|w| w == n.as_str()))
+            {
+                let client = kube::client(c).await?;
+                all.extend(alerts::check(name, c, &client, &cfg.alerts, Some(&here)).await?);
+            }
+            if json_out {
+                return print_json(&all);
+            }
+            if !cfg.alerts.enabled {
+                println!(
+                    "alerts are off (`enabled = false` under [alerts] in {})",
+                    config::path().display()
+                );
+            }
+            if all.is_empty() {
+                println!(
+                    "nothing alerts (stages {}; this repo's apps on any stage)",
+                    cfg.alerts.stages.join(", ")
+                );
+            }
+            for a in all {
+                println!(
+                    "{} {}{}",
+                    if a.level == "error" { "✗" } else { "!" },
+                    a.title,
+                    if a.sound { "  (sound)" } else { "" }
+                );
+                if !a.body.is_empty() {
+                    println!("    {}", a.body);
+                }
+            }
             Ok(())
         }
         Cmd::Dashboards { workloads } => {

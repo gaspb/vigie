@@ -390,7 +390,7 @@ pub async fn logs(
                 let mut labels = v.as_object().cloned().unwrap_or_default();
                 let line = labels
                     .remove("_msg")
-                    .and_then(|m| m.as_str().map(String::from))
+                    .and_then(|m| m.as_str().map(crate::workloads::strip_ansi))
                     .unwrap_or_default();
                 let ts = labels
                     .remove("_time")
@@ -429,7 +429,7 @@ pub async fn logs(
         for v in stream["values"].as_array().into_iter().flatten() {
             out.push(LogLine {
                 ts: v[0].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-                line: v[1].as_str().unwrap_or_default().to_string(),
+                line: crate::workloads::strip_ansi(v[1].as_str().unwrap_or_default()),
                 labels: labels.clone(),
             });
         }

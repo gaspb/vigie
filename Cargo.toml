@@ -29,6 +29,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 url = "2.5.9"
+tower-http = { version = "0.7.1", features = ["catch-panic"] }
 
 # The profile that 'dist' will build with
 [profile.dist]

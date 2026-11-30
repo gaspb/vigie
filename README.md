@@ -15,6 +15,9 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 - **Your Grafana dashboards, without Grafana.** The dashboards provisioned in the cluster (kube-prometheus-stack's,
   your own ConfigMaps, grafana-operator's) run against its Prometheus, their variables filled for the workload you're
   looking at.
+- **Alerts in herdr.** An app that degrades, a workload that starts failing, a Prometheus alert that fires: a toast in
+  herdr (click it to open it), herdr's sound on prod, a count on the Dock icon. Optionally in the status bar, so it
+  watches while the panel is closed.
 - **Your repo's apps.** The Argo CD apps that deploy the repo you're in (by git remote, image or name) come first.
 - **Built for agents.** Every command takes `--json`; `vigie --skill` tells an agent how to use it. Changes (sync,
   restart) on a prod cluster need its name, and the guide tells agents never to add it on their own.
@@ -24,10 +27,7 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 
 ```sh
 curl -LsSf https://github.com/gaspb/vigie/releases/latest/download/vigie-installer.sh | sh
-vigie contexts            # your kubeconfig's contexts
-vigie add stg --context gke_acme_europe-west1_staging
-vigie                     # what needs a look
-vigie setup herdr         # the Clusters panel in herdr (optional)
+vigie setup herdr         # the Clusters panel in herdr then  Ctrl+Shift+P > Clusters
 ```
 
 macOS and Linux (Intel and ARM). `vigie update` updates it later. With Rust: `cargo install --locked vigie`.
@@ -54,6 +54,7 @@ vigie workloads [-n ns]      Deployments, StatefulSets, DaemonSets, CronJobs
 vigie pods [-n ns] [-l sel]  pods, problems first
 vigie logs <app | deploy/api -n ns | pod -n ns> [--since 15m] [--grep x] [--previous] [--history]
 vigie events [-n ns] [--name x] [-w]
+vigie alerts                           what alerts right now
 vigie dashboards [--workloads]          the cluster's Grafana dashboards
 vigie dashboard <title> [--for deploy/api -n ns] [--since 1h]   a dashboard's panels, last value per series
 vigie promql '<query>' [--since 1h]
@@ -94,6 +95,21 @@ kind = "loki"                                    # victorialogs
 service = "logging/loki-gateway:80"
 ```
 
+- `[alerts]`: what raises an alert in herdr. Problems that start (not those already there), checked every minute.
+
+  ```toml
+  [alerts]
+  enabled = true
+  stages = ["stg", "staging", "preprod", "prod", "production"]   # this repo's apps alert on any stage
+  sound = ["prod", "production"]                                  # herdr's sound too
+  prometheus = true                                               # firing Prometheus alerts
+  severity = "warning"                                            # from: info, warning, critical
+  out_of_sync = true                                              # an auto-synced app left out of sync
+  resolved = true                                                 # say when it's fixed
+  mute = ["kube-system/*", "KubeSchedulerDown"]                   # namespace/name, name, alert name; * ends a prefix
+  ```
+
+  `alerts = false` under a cluster leaves it out.
 - `stage`: guessed from the context's name (`kind-…`, `minikube`, `docker-desktop` are `local`; `prod`, `stg`, `dev`
   in the name). Sync, restart and deleting a pod happen at once on local/dev/test, after a click elsewhere, and on
   `prod` after typing the cluster's name (`--confirm <name>` in the CLI).
@@ -116,19 +132,26 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
 
 ![](docs/overview.png)
 
-- **Tree**: your clusters (stage colour, how many things need a look), then this repo's apps, the other Argo CD apps,
-  and namespaces → workloads. The filter narrows apps, namespaces and workloads.
+- **Tree**: your clusters (stage colour, how many things need a look), then what you pinned, this repo's apps, the
+  other Argo CD apps, and namespaces → workloads. A section with more than 8 entries starts closed and still shows
+  what needs a look ("29 more, all fine"); click its header to open or close it. Right-click an app, a namespace or a
+  workload to pin it to the top or hide it ("3 hidden" brings them back). The filter searches everything.
+- **Views**: opening an app, a workload, logs or a dashboard replaces what's shown, with a breadcrumb back (Esc goes
+  back one); Ctrl/Cmd+click or Shift+click opens it in a tab of its own. **Pin** (in the breadcrumb bar) keeps a view
+  in the sidebar as it is, logs with their filter and range, a dashboard for its workload, a query.
 - **Needs a look**: apps not synced or healthy, failing workloads and pods, the last hour's warnings, nodes.
 - **App**: sync and health, the last sync, what's wrong (opened by itself when it isn't healthy), CPU and memory of
-  its workloads, its resources (a workload opens it, anything else shows the object), its history. **Refresh**,
+  its workloads, its resources by kind (workloads and kinds with a problem first; the rest closed when there are
+  many; a workload opens it, anything else shows the object), its history. **Refresh**,
   **Sync**, **Ask agent**.
 
   ![](docs/app.png)
 
 - **Workload**: CPU, memory and restarts, its pods (click for their logs, right-click to delete one), **the metrics it
   exposes itself** (click one to chart it: a rate for counters, p95 for histograms), events. **Logs**, **Restart**.
-- **Logs**: merged from all the workload's pods, following; **History** asks Loki or VictoriaLogs instead. A filter, a
-  time range, click a line to copy it.
+- **Logs**: merged from all the workload's pods, following; **History** asks Loki or VictoriaLogs instead. Terminal
+  colors are taken out; long lines wrap (**Wrap** off: one line each, scrolling sideways). Click a line to read it
+  whole below the list (JSON indented), select it or copy it. A filter, a time range.
 
   ![](docs/logs.png)
 
@@ -142,7 +165,10 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
 - **Metrics / Logs queries**: PromQL or LogQL, charted.
 - **Ask agent**: your question, with what vigie found (and the crashed containers' last lines, on local/dev/test
   clusters only), starts an agent in its own tab, or goes to one running in the space.
-- **No cluster yet**: the panel lists your kubeconfig's contexts; one click adds one.
+- **Alerts** (● in the header): what alerts now. **Show in the status bar** puts vigie beside herdr's status bar
+  (in a copy of a shipped layout: herdr's are read-only), where it keeps watching with the panel closed.
+- **No cluster yet**: the panel lists your kubeconfig's contexts; one click adds one, and discovery runs in the
+  background.
 
 ## Engine: `vigie serve`
 
@@ -153,8 +179,9 @@ The token is in `~/.local/state/vigie/serve.json`, readable only by you.
 
 | | |
 | --- | --- |
-| `GET /clusters?cwd=` · `POST /clusters` `{name, context?, stage?}` · `DELETE /clusters/:c` · `POST /clusters/:c/discover` | |
+| `GET /clusters?cwd=` · `POST /clusters` `{name, context?, stage?}` (discovers in the background: `discovering` on the cluster until done) · `DELETE /clusters/:c` · `POST /clusters/:c/discover` | |
 | `GET /contexts` | the kubeconfig's contexts, and which are added |
+| `GET /alerts?cwd=` | what alerts now in every cluster (`[alerts]`), each with a stable key; checked at most every 20 s |
 | `GET /clusters/:c/overview?cwd=` | nodes, problem pods and workloads, warnings, apps (this repo's marked) |
 | `GET /clusters/:c/apps?cwd=` · `GET /clusters/:c/apps/:ns/:app` · `POST …/refresh` `{hard}` · `POST …/sync` `{confirm, prune}` | Argo CD |
 | `GET /clusters/:c/namespaces` · `/workloads?ns=` · `/workloads/:kind/:ns/:name` · `/pods?ns=&selector=` · `/events?ns=&name=&range=` | |

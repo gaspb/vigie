@@ -2,7 +2,7 @@
 //! request, one per user, stops after an hour without requests.
 
 use crate::config::{self, Cluster};
-use crate::{argo, dashboards, discover, kube as k, obs, repo, why, workloads};
+use crate::{alerts, argo, dashboards, discover, kube as k, obs, repo, why, workloads};
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -36,6 +36,12 @@ pub fn ensure() -> Result<()> {
 
 struct Engine {
     info: Info,
+    /// Clusters being discovered in the background: None while it runs, the error if it failed.
+    discovering: Mutex<HashMap<String, Option<String>>>,
+    /// What the last background discovery noted, per cluster.
+    notes: Mutex<HashMap<String, Vec<String>>>,
+    /// The last alerts check per repo folder: the panel and the status item share it.
+    alerts: tokio::sync::Mutex<HashMap<String, (Instant, Value)>>,
     clients: tokio::sync::Mutex<HashMap<String, (String, kube::Client)>>,
     last: Mutex<Instant>,
     stop: tokio::sync::Notify,
@@ -137,11 +143,25 @@ pub fn cluster_row(name: &str, c: &Cluster) -> Value {
     })
 }
 
-async fn clusters(q: Q) -> R {
+async fn clusters(State(e): State<Shared>, q: Q) -> R {
     let cfg = config::load()?;
     let repo = here(&q);
+    let discovering = e.discovering.lock().unwrap().clone();
+    let notes = e.notes.lock().unwrap().clone();
+    let rows = cfg.clusters.iter().map(|(n, c)| {
+        let mut row = cluster_row(n, c);
+        match discovering.get(n) {
+            Some(None) => row["discovering"] = json!(true),
+            Some(Some(err)) => row["discovery_error"] = json!(err),
+            None => {}
+        }
+        if let Some(n) = notes.get(n) {
+            row["notes"] = json!(n);
+        }
+        row
+    });
     Ok(Json(json!({
-        "clusters": cfg.clusters.iter().map(|(n, c)| cluster_row(n, c)).collect::<Vec<_>>(),
+        "clusters": rows.collect::<Vec<_>>(),
         "default": cfg.default,
         "file": config::path(),
         "repo": repo.map(|r| json!({ "name": r.name, "remote": r.remote })),
@@ -168,28 +188,55 @@ struct AddReq {
 }
 
 /// Adds a cluster and discovers what it has (shared with `vigie add`).
-pub async fn add(
+/// The cluster a kubeconfig context makes, before discovery.
+pub fn prepare(
     name: &str,
     context: Option<&str>,
     stage: Option<&str>,
     kubeconfig: Option<&str>,
-) -> Result<(Cluster, discover::Found)> {
+) -> Result<Cluster> {
     let context = k::resolve_context(context.unwrap_or(name), kubeconfig)?;
-    let mut c = Cluster {
+    Ok(Cluster {
         stage: stage
             .map(String::from)
             .unwrap_or_else(|| config::guess_stage(&context).into()),
         context,
         kubeconfig: kubeconfig.map(String::from),
         ..Default::default()
-    };
+    })
+}
+
+/// Discovers what the cluster has and saves it under `name` (shared with `vigie add` and `discover`).
+pub async fn discover_into(
+    name: &str,
+    mut c: Cluster,
+    progress: bool,
+) -> Result<(Cluster, discover::Found)> {
+    if progress {
+        eprintln!("  connecting with context {}", c.context);
+    }
     let client = k::client(&c).await?;
-    let found = discover::discover(&client).await?;
+    let found = discover::discover_with(&client, progress).await?;
     apply(&mut c, &found);
     let mut cfg = config::load()?;
     cfg.clusters.insert(name.to_string(), c.clone());
     config::save(&cfg)?;
     Ok((c, found))
+}
+
+pub async fn add(
+    name: &str,
+    context: Option<&str>,
+    stage: Option<&str>,
+    kubeconfig: Option<&str>,
+) -> Result<(Cluster, discover::Found)> {
+    use std::io::IsTerminal;
+    discover_into(
+        name,
+        prepare(name, context, stage, kubeconfig)?,
+        std::io::stderr().is_terminal(),
+    )
+    .await
 }
 
 pub fn apply(c: &mut Cluster, f: &discover::Found) {
@@ -208,10 +255,36 @@ pub fn apply(c: &mut Cluster, f: &discover::Found) {
     c.discovered = Some(k::now() as u64);
 }
 
-async fn add_cluster(Json(r): Json<AddReq>) -> R {
-    let (c, found) = add(&r.name, r.context.as_deref(), r.stage.as_deref(), None).await?;
+/// Saves the cluster at once and discovers in the background: `GET /clusters` says when it's done.
+async fn add_cluster(State(e): State<Shared>, Json(r): Json<AddReq>) -> R {
+    let c = prepare(&r.name, r.context.as_deref(), r.stage.as_deref(), None)?;
+    let mut cfg = config::load()?;
+    cfg.clusters.insert(r.name.clone(), c.clone());
+    config::save(&cfg)?;
+    e.discovering.lock().unwrap().insert(r.name.clone(), None);
+    let (engine, name) = (e.clone(), r.name.clone());
+    tokio::spawn(async move {
+        let outcome =
+            match tokio::time::timeout(Duration::from_secs(90), discover_into(&name, c, false))
+                .await
+            {
+                Ok(Ok((_, found))) => Ok(found.notes),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(_) => Err("discovery took more than 90s".into()),
+            };
+        let mut d = engine.discovering.lock().unwrap();
+        match outcome {
+            Ok(notes) => {
+                d.remove(&name);
+                engine.notes.lock().unwrap().insert(name, notes);
+            }
+            Err(err) => {
+                d.insert(name, Some(err));
+            }
+        }
+    });
     Ok(Json(
-        json!({ "cluster": cluster_row(&r.name, &c), "notes": found.notes }),
+        json!({ "cluster": cluster_row(&r.name, &cfg.clusters[&r.name]), "discovering": true }),
     ))
 }
 
@@ -586,6 +659,57 @@ async fn render_dashboard(
     ))
 }
 
+/// What should alert now, in every cluster that alerts; checked at most every 20 s.
+async fn current_alerts(State(e): State<Shared>, q: Q) -> R {
+    let cwd = q.get("cwd").cloned().unwrap_or_default();
+    if let Some((at, v)) = e.alerts.lock().await.get(&cwd)
+        && at.elapsed() < Duration::from_secs(20)
+    {
+        return Ok(Json(v.clone()));
+    }
+    let cfg = config::load()?;
+    let repo = here(&q);
+    let mut list = vec![];
+    let mut errors = serde_json::Map::new();
+    if cfg.alerts.enabled {
+        let names: Vec<(String, Cluster)> = cfg
+            .clusters
+            .iter()
+            .filter(|(_, c)| c.alerts != Some(false))
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .collect();
+        let jobs = names.iter().map(|(n, c)| {
+            let (e, cfg, repo) = (&e, &cfg, repo.as_ref());
+            async move {
+                let client = e.cluster(n).await.map(|(_, client)| client);
+                match client {
+                    Ok(client) => (
+                        n.clone(),
+                        alerts::check(n, c, &client, &cfg.alerts, repo)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    ),
+                    Err(f) => (n.clone(), Err(f.1)),
+                }
+            }
+        });
+        for (n, r) in futures::future::join_all(jobs).await {
+            match r {
+                Ok(a) => list.extend(a),
+                Err(err) => {
+                    errors.insert(n, json!(err));
+                }
+            }
+        }
+    }
+    let v = json!({ "enabled": cfg.alerts.enabled, "resolved": cfg.alerts.resolved, "alerts": list, "errors": errors });
+    e.alerts
+        .lock()
+        .await
+        .insert(cwd, (Instant::now(), v.clone()));
+    Ok(Json(v))
+}
+
 async fn auth(State(e): State<Shared>, req: Request, next: Next) -> Response {
     let allowed = {
         let header = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
@@ -613,6 +737,9 @@ pub fn run() -> Result<()> {
         let info = lifecycle.publish(port)?;
         let engine = Arc::new(Engine {
             info: info.clone(),
+            discovering: Default::default(),
+            notes: Default::default(),
+            alerts: Default::default(),
             clients: Default::default(),
             last: Mutex::new(Instant::now()),
             stop: tokio::sync::Notify::new(),
@@ -623,6 +750,7 @@ pub fn run() -> Result<()> {
             .route("/shutdown", post(shutdown))
             .route("/clusters", get(clusters).post(add_cluster))
             .route("/contexts", get(contexts))
+            .route("/alerts", get(current_alerts))
             .route(c, delete(remove_cluster))
             .route(&format!("{c}/discover"), post(rediscover))
             .route(&format!("{c}/overview"), get(overview))
@@ -662,6 +790,21 @@ pub fn run() -> Result<()> {
             .route(&format!("{c}/dashboards"), get(list_dashboards))
             .route(&format!("{c}/dashboards/render"), post(render_dashboard))
             .layer(middleware::from_fn_with_state(engine.clone(), auth))
+            .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+                |err: Box<dyn std::any::Any + Send>| {
+                    let msg = err
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    eprintln!("vigie serve: a request panicked: {msg}");
+                    Fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("vigie hit a bug: {msg} (see ~/.local/state/vigie/serve.log)"),
+                    )
+                    .into_response()
+                },
+            ))
             .with_state(engine.clone());
         eprintln!("vigie serve {VERSION} on {}", info.url);
         let watcher = engine.clone();

@@ -10,8 +10,78 @@ pub struct Config {
     /// The cluster commands use when there are several and none is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    #[serde(default)]
+    pub alerts: Alerts,
     #[serde(default, rename = "cluster")]
     pub clusters: BTreeMap<String, Cluster>,
+}
+
+/// What raises an alert in herdr (a toast, the sound, the Dock badge) when it starts going wrong.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Alerts {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Clusters of these stages alert; this repo's apps alert on any stage.
+    #[serde(default = "alert_stages")]
+    pub stages: Vec<String>,
+    /// Stages whose alerts also play herdr's sound.
+    #[serde(default = "sound_stages")]
+    pub sound: Vec<String>,
+    /// Firing Prometheus alerts, from this severity up (info, warning, critical).
+    #[serde(default = "yes")]
+    pub prometheus: bool,
+    #[serde(default = "warning")]
+    pub severity: String,
+    /// An app with auto-sync that stays out of sync.
+    #[serde(default = "yes")]
+    pub out_of_sync: bool,
+    /// Say so when an alert's problem is gone.
+    #[serde(default = "yes")]
+    pub resolved: bool,
+    /// Never alert about these: `namespace/name`, `name`, an alert name; `*` ends a prefix.
+    #[serde(default)]
+    pub mute: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+fn warning() -> String {
+    "warning".into()
+}
+fn alert_stages() -> Vec<String> {
+    ["stg", "staging", "preprod", "prod", "production"]
+        .map(String::from)
+        .to_vec()
+}
+fn sound_stages() -> Vec<String> {
+    ["prod", "production"].map(String::from).to_vec()
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Alerts {
+            enabled: true,
+            stages: alert_stages(),
+            sound: sound_stages(),
+            prometheus: true,
+            severity: warning(),
+            out_of_sync: true,
+            resolved: true,
+            mute: vec![],
+        }
+    }
+}
+
+impl Alerts {
+    pub fn muted(&self, candidates: &[&str]) -> bool {
+        self.mute.iter().any(|m| {
+            candidates.iter().any(|c| match m.strip_suffix('*') {
+                Some(prefix) => c.starts_with(prefix),
+                None => c == m,
+            })
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -31,6 +101,9 @@ pub struct Cluster {
     pub metrics: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Endpoint>,
+    /// `false` keeps this cluster out of alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<bool>,
     /// When discovery last ran (unix seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered: Option<u64>,
@@ -229,6 +302,14 @@ mod tests {
         );
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.alerts, Alerts::default());
+        let partial: Config =
+            toml::from_str("[alerts]\nsound = []\nmute = [\"kube-system/*\"]\n").unwrap();
+        assert!(partial.alerts.enabled && partial.alerts.sound.is_empty());
+        assert!(
+            partial.alerts.muted(&["kube-system/coredns"])
+                && !partial.alerts.muted(&["api/coredns"])
+        );
         assert_eq!(back.clusters["stg"].metrics, c.clusters["stg"].metrics);
         assert_eq!(back.pick(None).unwrap().0, "stg");
     }

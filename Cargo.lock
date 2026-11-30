@@ -1899,8 +1899,10 @@ dependencies = [
  "base64 0.22.1",
  "bitflags",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "mime",
  "percent-encoding",
  "pin-project-lite",
@@ -2094,6 +2096,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "tower-http",
  "ureq",
  "url",
 ]
