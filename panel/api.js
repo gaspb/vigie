@@ -41,4 +41,4 @@ export function missing(e) {
   return /not found|cannot start|No such file/i.test(String(e?.message ?? e));
 }
 
-export const INSTALL = "cargo install --locked --git https://github.com/gaspb/vigie vigie";
+export const INSTALL = "curl -LsSf https://github.com/gaspb/vigie/releases/latest/download/vigie-installer.sh | sh";

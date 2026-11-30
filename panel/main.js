@@ -3,7 +3,7 @@
 // Open it as a tab: tab.new {mod: "vigie", name: "Clusters"}.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
-import { spaces, focused, theme, settings, props, nextCommand } from "herdr";
+import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
@@ -85,7 +85,7 @@ export default class Vigie extends View {
       try {
         const out = await this.api("GET", "/clusters");
         const first = this.clusters === null;
-        this.clusters = out.clusters; this.repo = out.repo; this.file = out.file; this.error = null;
+        this.clusters = out.clusters; this.repo = out.repo; this.file = out.file; this.update = out.update; this.error = null;
         if (first) this.firstOpen(cx);
         for (const c of this.clusters) if (this.state(c.name).open) this.loadOverview(c.name, cx, true);
       } catch (e) {
@@ -683,6 +683,7 @@ export default class Vigie extends View {
           .on_click((_e, cx) => this.load(cx)).child("↻")))
       .child(h_flex().h(34).flex_none().mx(8).my(6).px(10).items_center().rounded(8).border_1().border_color(t.border).key_context("VigieFilter")
         .child(Input.new(this.filterInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+      .when(Boolean(this.update) && this.dismissedUpdate !== this.update, (e) => e.child(this.updateBar(t)))
       .when(!rows.length, (e) => e.child(v_flex().p(12).gap(10).text_size(12).text_color(this.error ? t.ansi1 : t.dim).child(copyable("vigie-empty", empty))
         .when(Boolean(this.clusters) && !this.error, (e) => e.child(h_flex().child(this.button("vigie-first-add", "+ Add a cluster", (cx) => this.openAdd(cx), { t, primary: true }))))))
       .when(rows.length > 0, (e) => e.child(div().id("vigie-tree-wrap").flex_1().min_h(0).relative().px(4).text_size(12.5)
@@ -691,6 +692,16 @@ export default class Vigie extends View {
           .size_full().track_scroll(this.treeScroll).on_item_click((key, cx) => this.clickTree(key, cx))
           .on_item_secondary_click((key, e, cx) => { this.treeSel = key; openMenu(this, e, this.treeItems(key), cx); }))
         .child(Scrollbar.vertical("vigie-tree").absolute().inset_0())));
+  }
+
+  /** A newer vigie is out: one click updates it (the panel and the engine follow). */
+  updateBar(t) {
+    const link = (id, label, click) => div().id(id).px(6).py(2).rounded(5).text_size(12).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => click(cx)).child(label);
+    return h_flex().mx(8).mb(6).px(10).py(5).gap(6).items_center().rounded(7).bg(t.raised).text_size(12)
+      .child(div().flex_1().min_w(0).truncate().child(`vigie ${this.update} is out`))
+      .child(link("vigie-update", "Update", () => run("terminal.open", { argv: ["vigie", "update"], folder: this.folder(), place: "right", name: "vigie update" })))
+      .child(link("vigie-update-later", "Later", (cx) => { this.dismissedUpdate = this.update; cx.notify(); }));
   }
 
   tabStrip(t) {

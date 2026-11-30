@@ -19,7 +19,7 @@ pub struct ContextInfo {
 fn kubeconfig(path: Option<&str>) -> Result<Kubeconfig> {
     match path {
         Some(p) => {
-            let p = common::scope::expand(p, &std::env::current_dir().unwrap_or_default());
+            let p = herdr_kit::scope::expand(p, &std::env::current_dir().unwrap_or_default());
             Kubeconfig::read_from(&p).with_context(|| format!("cannot read {}", p.display()))
         }
         None => Kubeconfig::read()

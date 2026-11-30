@@ -254,15 +254,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "common"
-version = "0.1.0"
-source = "git+https://github.com/gaspb/furet?rev=d556e4b#d556e4b3dd512808b3e2fc76c9071e4fc0b927ee"
-dependencies = [
- "anyhow",
- "serde_json",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -496,6 +487,16 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "herdr-kit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde_json",
+ "ureq",
+]
 
 [[package]]
 name = "http"
@@ -1926,8 +1927,8 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
- "common",
  "futures",
+ "herdr-kit",
  "http",
  "k8s-openapi",
  "kube",

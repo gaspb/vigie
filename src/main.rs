@@ -6,6 +6,7 @@ mod obs;
 mod panel;
 mod repo;
 mod serve;
+mod update;
 mod why;
 mod workloads;
 
@@ -171,6 +172,8 @@ enum Cmd {
     Setup { what: String },
     /// Where the config file is.
     Path,
+    /// Update vigie (the panel and the engine follow).
+    Update,
 }
 
 fn main() {
@@ -261,6 +264,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", config::path().display());
             Ok(())
         }
+        Cmd::Update => update::run(),
         Cmd::Contexts => {
             let cfg = config::load()?;
             let list = kube::contexts(None)?;
@@ -986,7 +990,9 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             println!("restarting {kind}/{w}");
             Ok(())
         }
-        Cmd::Contexts | Cmd::Serve { .. } | Cmd::Setup { .. } | Cmd::Path => unreachable!(),
+        Cmd::Contexts | Cmd::Serve { .. } | Cmd::Setup { .. } | Cmd::Path | Cmd::Update => {
+            unreachable!()
+        }
     }
 }
 

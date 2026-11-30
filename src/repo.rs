@@ -35,7 +35,7 @@ pub fn normalize(url: &str) -> String {
 }
 
 pub fn at(dir: &Path) -> Repo {
-    let root = common::scope::project_root(dir);
+    let root = herdr_kit::scope::project_root(dir);
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())

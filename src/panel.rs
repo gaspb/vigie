@@ -1,6 +1,6 @@
 //! The herdr panel, carried by the binary so it always matches the engine it talks to.
 
-use common::herdr::{Installed, Mod, Program};
+use herdr_kit::herdr::{Installed, Mod, Program};
 
 macro_rules! files {
     ($($path:literal),* $(,)?) => { &[$(($path, include_str!(concat!("../panel/", $path)))),*] };
@@ -22,7 +22,7 @@ pub const PANEL: Mod = Mod {
 };
 
 pub fn setup() -> anyhow::Result<()> {
-    common::herdr::setup(&Program {
+    herdr_kit::herdr::setup(&Program {
         id: "vigie",
         name: "Clusters",
         icon_svg: include_str!("../assets/herdr-icon.svg"),

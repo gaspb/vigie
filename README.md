@@ -17,12 +17,14 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 ## Quick start
 
 ```sh
-cargo install --locked --git https://github.com/gaspb/vigie vigie
+curl -LsSf https://github.com/gaspb/vigie/releases/latest/download/vigie-installer.sh | sh
 vigie contexts            # your kubeconfig's contexts
 vigie add stg --context gke_acme_europe-west1_staging
 vigie                     # what needs a look
 vigie setup herdr         # the Clusters panel in herdr (optional)
 ```
+
+macOS and Linux (Intel and ARM). `vigie update` updates it later. With Rust: `cargo install --locked vigie`.
 
 Or ask your agent: "add my staging cluster to vigie". For Claude Code, add to `~/.claude/CLAUDE.md`:
 
@@ -52,6 +54,7 @@ vigie sync <app> [--confirm <cluster>] sync an app (the name is needed on prod)
 vigie restart deploy/api -n ns [--confirm <cluster>]
 vigie serve --ensure | --stop          the engine behind the panel
 vigie setup herdr
+vigie update                           update vigie (the panel and the engine follow)
 ```
 
 `-c <cluster>` (or `VIGIE_CLUSTER`) picks the cluster when there are several; otherwise the only one, or `default`
@@ -135,3 +138,12 @@ The token is in `~/.local/state/vigie/serve.json`, readable only by you.
 | `POST /clusters/:c/promql` · `/logql` `{query, range, step?, limit?}` | |
 | `GET /clusters/:c/why?app=` or `?kind=&ns=&name=` | the report `vigie why` prints |
 | `GET /clusters/:c/object?group=&kind=&ns=&name=` | an object as JSON (Secrets show their keys only) |
+
+Updates: the engine looks for a newer release twice a day (`VIGIE_NO_UPDATE_CHECK=1` turns that off) and the panel
+offers **Update**, which runs `vigie update`.
+
+## Releasing
+
+`cargo release patch --execute` (or minor, major) bumps the version, commits, tags `vX.Y.Z` and pushes. The tag
+builds the binaries and the installer, makes the GitHub Release and publishes the crate to crates.io (trusted
+publishing, no token in the repo).

@@ -118,7 +118,7 @@ pub fn guess_stage(name: &str) -> &'static str {
 pub fn home() -> PathBuf {
     std::env::var_os("VIGIE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| common::scope::config_home().join("vigie"))
+        .unwrap_or_else(|| herdr_kit::scope::config_home().join("vigie"))
 }
 
 pub fn path() -> PathBuf {
@@ -143,7 +143,7 @@ pub fn save(c: &Config) -> Result<()> {
         "# Clusters for vigie: `vigie add <name>`, `vigie discover <name>`. Edit freely.\n\n{}",
         toml::to_string_pretty(c)?
     );
-    common::herdr::write_atomic(&path(), &text)
+    herdr_kit::herdr::write_atomic(&path(), &text)
 }
 
 impl Config {

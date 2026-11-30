@@ -3,207 +3,39 @@
 
 use crate::config::{self, Cluster};
 use crate::{argo, discover, kube as k, obs, repo, why, workloads};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use herdr_kit::engine::Info;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const IDLE: Duration = Duration::from_secs(3600);
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Info {
-    pub url: String,
-    pub port: u16,
-    pub token: String,
-    pub pid: u32,
-    pub version: String,
-    #[serde(default)]
-    pub build: String,
-}
-
-fn build_id() -> String {
-    std::env::current_exe()
-        .and_then(fs::metadata)
-        .map(|m| {
-            let t = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            format!("{t}-{}", m.len())
-        })
-        .unwrap_or_default()
-}
-
-pub fn dir() -> PathBuf {
-    std::env::var_os("VIGIE_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::scope::state_home().join("vigie"))
-}
-
-fn info_file() -> PathBuf {
-    dir().join("serve.json")
-}
-
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("/dev/urandom is readable");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn private_dir() -> Result<PathBuf> {
-    let d = dir();
-    fs::create_dir_all(&d).with_context(|| format!("cannot create {}", d.display()))?;
-    fs::set_permissions(&d, fs::Permissions::from_mode(0o700))?;
-    Ok(d)
-}
-
-fn write_info(info: &Info) -> Result<()> {
-    let path = info_file();
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(serde_json::to_string(info)?.as_bytes())?;
-    fs::rename(tmp, path)?;
-    Ok(())
-}
-
-fn read_info() -> Option<Info> {
-    serde_json::from_str(&fs::read_to_string(info_file()).ok()?).ok()
-}
-
-/// A tiny client for asking a running engine about itself.
-fn call(info: &Info, method: &str, path: &str) -> Option<(u16, String)> {
-    let addr = format!("127.0.0.1:{}", info.port).parse().ok()?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        info.port, info.token
-    );
-    s.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).ok()?;
-    let status = resp.split_whitespace().nth(1)?.parse().ok()?;
-    Some((
-        status,
-        resp.split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_default(),
-    ))
-}
-
-fn current(info: &Info) -> Option<bool> {
-    let (status, body) = call(info, "GET", "/health")?;
-    if status != 200 {
-        return None;
-    }
-    let v: Value = serde_json::from_str(&body).ok()?;
-    Some(v["version"] == VERSION && v["build"] == build_id())
-}
-
-fn lock() -> Result<Option<fs::File>> {
-    let f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(private_dir()?.join("serve.lock"))?;
-    use std::os::fd::AsRawFd;
-    let ok = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    Ok(ok.then_some(f))
+fn lifecycle() -> herdr_kit::engine::Engine {
+    herdr_kit::engine::Engine::new("vigie", VERSION)
 }
 
 pub fn stop() -> bool {
-    let Some(info) = read_info() else {
-        return false;
-    };
-    let asked = call(&info, "POST", "/shutdown").is_some_and(|(s, _)| s == 200);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while asked && Instant::now() < deadline && call(&info, "GET", "/health").is_some() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    asked
+    lifecycle().stop()
 }
 
 /// Starts the engine in the background unless a current one runs; prints how to reach it.
 pub fn ensure() -> Result<()> {
-    if let Some(info) = read_info() {
-        match current(&info) {
-            Some(true) => {
-                println!("{}", serde_json::to_string(&info)?);
-                return Ok(());
-            }
-            Some(false) => {
-                stop();
-            }
-            None => {}
-        }
-    }
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(private_dir()?.join("serve.log"))?;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let _ = fs::remove_file(info_file());
-    let mut child = cmd.spawn().context("cannot start vigie serve")?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Some(info) = read_info()
-            && current(&info) == Some(true)
-        {
-            println!("{}", serde_json::to_string(&info)?);
-            return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            anyhow::bail!(
-                "vigie serve exited ({status}); see {}",
-                dir().join("serve.log").display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    anyhow::bail!(
-        "vigie serve didn't start in 15s; see {}",
-        dir().join("serve.log").display()
-    )
+    println!("{}", lifecycle().ensure()?.to_json());
+    Ok(())
 }
 
 struct Engine {
-    token: String,
-    host: String,
+    info: Info,
     clients: tokio::sync::Mutex<HashMap<String, (String, kube::Client)>>,
     last: Mutex<Instant>,
     stop: tokio::sync::Notify,
@@ -286,7 +118,7 @@ fn range_of(q: &HashMap<String, String>, default: i64) -> Result<i64, Fail> {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "version": VERSION, "build": build_id() }))
+    Json(lifecycle().health())
 }
 
 async fn shutdown(State(e): State<Shared>) -> Json<Value> {
@@ -313,6 +145,7 @@ async fn clusters(q: Q) -> R {
         "default": cfg.default,
         "file": config::path(),
         "repo": repo.map(|r| json!({ "name": r.name, "remote": r.remote })),
+        "update": crate::update::available(),
     })))
 }
 
@@ -706,20 +539,12 @@ async fn object(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
 }
 
 async fn auth(State(e): State<Shared>, req: Request, next: Next) -> Response {
-    let headers = req.headers();
-    let host_ok = headers.get(header::HOST).and_then(|h| h.to_str().ok()) == Some(e.host.as_str());
-    let token_ok = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .is_some_and(|t| {
-            t.len() == e.token.len()
-                && t.bytes()
-                    .zip(e.token.bytes())
-                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                    == 0
-        });
-    if !host_ok || !token_ok {
+    let allowed = {
+        let header = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
+        e.info
+            .allows(header(header::HOST), header(header::AUTHORIZATION))
+    };
+    if !allowed {
         return Fail(StatusCode::UNAUTHORIZED, "unauthorized".into()).into_response();
     }
     *e.last.lock().unwrap() = Instant::now();
@@ -727,29 +552,23 @@ async fn auth(State(e): State<Shared>, req: Request, next: Next) -> Response {
 }
 
 pub fn run() -> Result<()> {
-    let Some(_lock) = lock()? else {
+    let lifecycle = lifecycle();
+    let Some(_lock) = lifecycle.lock()? else {
         anyhow::bail!("another vigie serve is running (vigie serve --stop stops it)");
     };
     let _ = crate::panel::PANEL.refresh();
+    crate::update::watch();
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let info = lifecycle.publish(port)?;
         let engine = Arc::new(Engine {
-            token: random_hex(24),
-            host: format!("127.0.0.1:{port}"),
+            info: info.clone(),
             clients: Default::default(),
             last: Mutex::new(Instant::now()),
             stop: tokio::sync::Notify::new(),
         });
-        let info = Info {
-            url: format!("http://127.0.0.1:{port}"),
-            port,
-            token: engine.token.clone(),
-            pid: std::process::id(),
-            version: VERSION.into(),
-            build: build_id(),
-        };
         let c = "/clusters/{c}";
         let api = Router::new()
             .route("/health", get(health))
@@ -794,7 +613,6 @@ pub fn run() -> Result<()> {
             .route(&format!("{c}/object"), get(object))
             .layer(middleware::from_fn_with_state(engine.clone(), auth))
             .with_state(engine.clone());
-        write_info(&info)?;
         eprintln!("vigie serve {VERSION} on {}", info.url);
         let watcher = engine.clone();
         let idle = async move {
@@ -810,9 +628,7 @@ pub fn run() -> Result<()> {
         axum::serve(listener, api)
             .with_graceful_shutdown(idle)
             .await?;
-        if read_info().is_some_and(|i| i.pid == std::process::id()) {
-            let _ = fs::remove_file(info_file());
-        }
+        lifecycle.retire(&info);
         anyhow::Ok(())
     })
 }
