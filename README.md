@@ -12,9 +12,10 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 - **What's wrong first.** Failing pods and workloads, apps not synced or healthy, recent warnings, before anything else.
   `vigie why <app>` puts Argo CD's status, the failing pods, their last log lines before the crash and the warnings
   in one answer.
-- **Your Grafana dashboards, without Grafana.** The dashboards provisioned in the cluster (kube-prometheus-stack's,
-  your own ConfigMaps, grafana-operator's) run against its Prometheus, their variables filled for the workload you're
-  looking at.
+- **Your Grafana dashboards.** The dashboards provisioned in the cluster (kube-prometheus-stack's, your own
+  ConfigMaps, grafana-operator's) run against its Prometheus, their variables filled for the workload you're looking
+  at. Connect Grafana (`vigie grafana-connect <name>`, or **Connect Grafana** in the panel) and it's all of Grafana's
+  dashboards, wherever they come from (files, git, its database), every panel run by Grafana: SQL ones too.
 - **Alerts in herdr.** An app that degrades, a workload that starts failing, a Prometheus alert that fires: a toast in
   herdr (click it to open it), herdr's sound on prod, a count on the Dock icon. Optionally in the status bar, so it
   watches while the panel is closed. A Prometheus alert opens on what fires: since when, its summary and labels, its
@@ -57,6 +58,8 @@ vigie logs <app | deploy/api -n ns | pod -n ns> [--since 15m] [--grep x] [--prev
 vigie events [-n ns] [--name x] [-w]
 vigie alerts                           what alerts right now
 vigie dashboards [--workloads]          the cluster's Grafana dashboards
+vigie grafana-connect [<name>] [--url u] [--token-stdin] [--confirm name]   all of Grafana's, run by Grafana
+vigie grafana-forget [<name>]           its token forgotten
 vigie dashboard <title> [--for deploy/api -n ns] [--since 1h]   a dashboard's panels, last value per series
 vigie promql '<query>' [--since 1h]
 vigie logql '<query>' [--since 1h]
@@ -160,6 +163,15 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
   Resources and Networking ones, or yours); one opens with its variables filled for it. **Dashboards** on a cluster
   lists them all. They're read from ConfigMaps labelled `grafana_dashboard` and grafana-operator's GrafanaDashboards,
   so no Grafana URL or token; Prometheus panels are shown, Loki ones aren't yet.
+
+  Connected to Grafana, they're all of Grafana's and Grafana runs every panel (Prometheus, Loki, ClickHouse,
+  Postgres…), variables included (an "All" one gets its values from its own query). `vigie grafana-connect` finds
+  Grafana in the cluster, reads its admin login where Grafana reads it (its pod's environment, often a Secret), makes a
+  Viewer service account `vigie` and a token, and keeps only the token, in `tokens/<name>.grafana` next to the
+  config file (mode 600). The admin password is used once and not kept. When vigie can't read it (no access to the
+  Secret, or a password changed in Grafana since), it asks for it; `--token-stdin` takes a token you made instead.
+  Requests to Grafana go through a port-forward (the API server's proxy drops the Authorization header), or to
+  `--url`.
 
   ![](docs/dashboard.png)
 

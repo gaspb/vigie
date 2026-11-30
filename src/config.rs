@@ -101,6 +101,9 @@ pub struct Cluster {
     pub metrics: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Endpoint>,
+    /// Grafana, when found or set; its token is kept apart (`vigie grafana-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grafana: Option<Endpoint>,
     /// `false` keeps this cluster out of alerts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerts: Option<bool>,

@@ -5,7 +5,7 @@
 
 use crate::kube::explain;
 use anyhow::{Context, Result, bail};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::{Pod, Service};
@@ -95,7 +95,7 @@ const TARGET_FOR: Duration = Duration::from_secs(60);
 type Target = (String, String, u16);
 
 struct Conn {
-    sender: hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     pf: kube::api::Portforwarder,
     last: Instant,
 }
@@ -160,11 +160,29 @@ fn idle(service: &str) -> Option<Conn> {
     None
 }
 
-async fn send(conn: &mut Conn, path: &str) -> Result<(http::StatusCode, String)> {
+/// A request to send over a forwarded connection.
+pub struct Req<'a> {
+    pub method: http::Method,
+    pub path: &'a str,
+    pub headers: &'a [(&'a str, String)],
+    pub body: Option<&'a [u8]>,
+}
+
+async fn send(conn: &mut Conn, r: &Req<'_>) -> Result<(http::StatusCode, String)> {
     conn.sender.ready().await?;
-    let req = http::Request::get(path)
-        .header(http::header::HOST, "localhost")
-        .body(Empty::<Bytes>::new())?;
+    let mut req = http::Request::builder()
+        .method(r.method.clone())
+        .uri(r.path)
+        .header(http::header::HOST, "localhost");
+    for (k, v) in r.headers {
+        req = req.header(*k, v);
+    }
+    if r.body.is_some() {
+        req = req.header(http::header::CONTENT_TYPE, "application/json");
+    }
+    let req = req.body(Full::new(Bytes::copy_from_slice(
+        r.body.unwrap_or_default(),
+    )))?;
     let res = conn.sender.send_request(req).await?;
     let status = res.status();
     let body = res.into_body().collect().await?.to_bytes();
@@ -173,6 +191,28 @@ async fn send(conn: &mut Conn, path: &str) -> Result<(http::StatusCode, String)>
 
 /// GET `path` (with its query) on one of the service's pods.
 pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<String> {
+    let req = Req {
+        method: http::Method::GET,
+        path,
+        headers: &[],
+        body: None,
+    };
+    let (status, text) = request(client, service, &req).await?;
+    if !status.is_success() {
+        bail!(
+            "{service} answered {status}: {}",
+            text.chars().take(300).collect::<String>()
+        );
+    }
+    Ok(text)
+}
+
+/// A request on one of the service's pods, and its answer whatever the status.
+pub async fn request(
+    client: &kube::Client,
+    service: &str,
+    req: &Req<'_>,
+) -> Result<(http::StatusCode, String)> {
     let slots = SLOTS
         .lock()
         .unwrap()
@@ -187,19 +227,18 @@ pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<Str
         Some(c) => c,
         None => open(client, service).await?,
     };
-    let answer = match send(&mut conn, path).await {
+    let answer = match send(&mut conn, req).await {
         Ok(a) => a,
         Err(_) if !fresh => {
             forget(service);
             conn = open(client, service).await?;
-            send(&mut conn, path).await?
+            send(&mut conn, req).await?
         }
         Err(e) => {
             forget(service);
             return Err(e);
         }
     };
-    let (status, text) = answer;
     conn.last = Instant::now();
     if !conn.sender.is_closed() {
         IDLE_CONNS
@@ -209,11 +248,5 @@ pub async fn get(client: &kube::Client, service: &str, path: &str) -> Result<Str
             .or_default()
             .push(conn);
     }
-    if !status.is_success() {
-        bail!(
-            "{service} answered {status}: {}",
-            text.chars().take(300).collect::<String>()
-        );
-    }
-    Ok(text)
+    Ok(answer)
 }

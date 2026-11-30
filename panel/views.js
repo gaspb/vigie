@@ -2,6 +2,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, TextView, Scrollbar } from "gpui-base";
 import { barChart, lineChart, seriesCharts, fmt, tint, clock, grafanaUnit } from "./chart.js";
+import { run } from "herdr";
 import { askBar } from "./ask.js";
 
 export const RANGES = ["15m", "1h", "6h", "24h"];
@@ -154,7 +155,7 @@ export function overviewBody(view, tab, t) {
     ], [
       view.button(`vigie-ov-promql-${tab.id}`, "Metrics", (cx) => view.openQuery(tab.cluster, "promql", cx), { t, disabled: !c?.metrics }),
       view.button(`vigie-ov-logql-${tab.id}`, "Logs", (cx) => view.openQuery(tab.cluster, "logql", cx), { t, disabled: !c?.logs }),
-      view.button(`vigie-ov-dash-${tab.id}`, "Dashboards", (cx) => view.openDashboards(tab.cluster, cx), { t, disabled: !c?.metrics }),
+      view.button(`vigie-ov-dash-${tab.id}`, "Dashboards", (cx) => view.openDashboards(tab.cluster, cx), { t, disabled: !c?.metrics && !c?.grafana }),
       view.button(`vigie-ov-disc-${tab.id}`, "Discover again", (cx) => view.rediscover(tab.cluster, cx), { t }),
       view.button(`vigie-ov-reload-${tab.id}`, "↻", (cx) => view.loadOverview(tab.cluster, cx), { t }),
     ]))
@@ -322,7 +323,7 @@ export function workloadBody(view, tab, t) {
             .tooltip(x.query).on_click((_e, cx) => view.toggleChart(tab, x, cx)).child(x.name);
         })),
       ])))
-      .when(Boolean(c?.metrics) && dashes.length > 0, (e) => e.child(section(t, `Grafana dashboards · ${dashes.length}`, [
+      .when(Boolean(c?.metrics || c?.grafana_connected) && dashes.length > 0, (e) => e.child(section(t, `Grafana dashboards · ${dashes.length}`, [
         h_flex().px(14).gap(6).flex_wrap().children(dashes.map((x, i) => div().id(`vigie-wl-dash-${tab.id}-${i}`).px(8).py(2).rounded(5).text_size(11.5).cursor_pointer()
           .bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => view.openDashboard(tab.cluster, x, { namespace: w.namespace, kind: w.kind, name: w.name }, cx)).child(x.title))),
@@ -471,14 +472,27 @@ export function helpBody(view, t) {
 
 const SCOPES = [["workload", "About a workload"], ["pod", "About a pod"], ["namespace", "About a namespace"], ["cluster", "The cluster"]];
 
+/** Grafana found but not connected: connecting (in a terminal: it may ask for the admin password) reads all of it. */
+function connectGrafana(view, tab, t) {
+  const c = view.cluster(tab.cluster);
+  if (!c?.grafana || c.grafana_connected) return null;
+  return h_flex().mx(12).mt(10).p(10).gap(10).items_center().rounded(8).border_1().border_color(tint(t.accent, "66")).bg(tint(t.accent, "12")).text_size(12)
+    .child(div().flex_1().min_w(0).child(`Grafana is in ${tab.cluster}: connect it to see all its dashboards, every panel run by Grafana (SQL ones too). vigie makes a read-only service account for it.`))
+    .child(view.button(`vigie-dl-connect-${tab.id}`, "Connect Grafana", () => run("terminal.open", {
+      argv: ["vigie", "grafana-connect", tab.cluster], folder: view.folder(), place: "right", name: `vigie · Grafana · ${tab.cluster}`,
+    }), { t, color: t.accent }));
+}
+
 export function dashboardsBody(view, tab, t) {
   const d = view.state(tab.cluster).dashboards;
   if (!d?.list) return d?.error ? errorBox(view, t, `vigie-dl-err-${tab.id}`, d.error) : dimText(t, "Looking for dashboards…");
   const f = (tab.filter ?? "").toLowerCase();
   const list = d.list.filter((x) => !f || x.title.toLowerCase().includes(f));
+  const from = d.list.some((x) => x.source === "grafana") ? "from Grafana" : "read from the cluster";
   return v_flex().id(`vigie-dl-${tab.id}`).size_full().overflow_y_scroll().pb(16)
-    .child(toolbar(t, [div().font_semibold().child("Grafana dashboards"), div().text_size(11.5).text_color(t.dim).child(`${d.list.length} in ${tab.cluster}, read from the cluster`)],
+    .child(toolbar(t, [div().font_semibold().child("Grafana dashboards"), div().text_size(11.5).text_color(t.dim).child(`${d.list.length} in ${tab.cluster}, ${from}`)],
       [view.button(`vigie-dl-reload-${tab.id}`, "↻", (cx) => view.loadDashboards(tab.cluster, cx, true), { t })]))
+    .when(Boolean(connectGrafana(view, tab, t)), (e) => e.child(connectGrafana(view, tab, t)))
     .when(!d.list.length, (e) => e.child(dimText(t, "None found: vigie reads ConfigMaps labelled grafana_dashboard (kube-prometheus-stack, Grafana's sidecar) and grafana-operator's GrafanaDashboards.")))
     .children(SCOPES.map(([scope, label]) => [scope, label, list.filter((x) => x.scope === scope)]).filter(([, , xs]) => xs.length).map(([scope, label, xs]) =>
       section(t, `${label} · ${xs.length}`, xs.map((x, i) => line(`vigie-dl-${tab.id}-${scope}-${i}`, t, [
@@ -490,12 +504,25 @@ export function dashboardsBody(view, tab, t) {
 
 const PANEL_ROW = 236;
 
+/** A table panel's rows (Grafana's, from a SQL datasource): a header, then rows, scrolling. */
+function tableView(id, table, t) {
+  const cols = table.columns ?? [], rows = table.rows ?? [];
+  const show = (v) => (v == null ? "" : typeof v === "number" ? fmt(v) : String(v));
+  return v_flex().id(`${id}-tbl`).flex_1().min_h(0).overflow_y_scroll().text_size(11)
+    .child(h_flex().gap(8).pb(3).border_b(1).border_color(t.border).text_color(t.dim)
+      .children(cols.map((c) => div().flex_1().min_w(0).truncate().child(c))))
+    .children(rows.map((r) => h_flex().gap(8).py(1)
+      .children(r.map((v) => div().flex_1().min_w(0).truncate().text_color(typeof v === "number" ? t.foreground : t.muted).child(show(v))))))
+    .when((table.total ?? rows.length) > rows.length, (e) => e.child(div().pt(3).text_color(t.dim).child(`${rows.length} of ${table.total} rows`)));
+}
+
 function panelCard(id, meta, p, t, width) {
   const title = meta.title || "untitled";
   const card = v_flex().id(id).w(width).flex_none().h(PANEL_ROW - 12).p(10).gap(6).rounded(8).border_1().border_color(t.border).overflow_hidden();
   if (!p) return card.child(div().text_size(12).font_semibold().truncate().child(title)).child(div().text_size(11).text_color(t.dim).child("loading…"));
   const format = grafanaUnit(p.unit, p.title);
   if (p.error) return card.child(div().text_size(12).font_semibold().truncate().child(title)).child(div().text_size(11).text_color(t.ansi1).child(p.error));
+  if (p.table && (p.kind === "table" || !p.series.length)) return card.child(div().text_size(12).font_semibold().truncate().child(title)).child(tableView(id, p.table, t));
   if (["stat", "gauge", "bargauge", "singlestat"].includes(p.kind) && p.series.length) {
     const palette = [t.accent, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi4];
     return card.child(div().text_size(12).font_semibold().truncate().child(title))
