@@ -23,10 +23,7 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 
 ```sh
 curl -LsSf https://github.com/gaspb/vigie/releases/latest/download/vigie-installer.sh | sh
-vigie contexts            # your kubeconfig's contexts
-vigie add stg --context gke_acme_europe-west1_staging
-vigie                     # what needs a look
-vigie setup herdr         # the Clusters panel in herdr (optional)
+vigie setup herdr         # the Clusters panel in herdr then  Ctrl+Shift+P > Clusters
 ```
 
 macOS and Linux (Intel and ARM). `vigie update` updates it later. With Rust: `cargo install --locked vigie`.
