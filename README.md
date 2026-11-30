@@ -1,5 +1,7 @@
 # vigie
 
+![vigie in herdr: a crash-looping deployment on staging, what's wrong with it (the container's last lines before it crashed), its memory and restarts, and its pods](docs/hero.png)
+
 Your Kubernetes clusters, their Argo CD apps, metrics and logs: in [herdr](https://herdr.dev) for you, in the terminal
 for your coding agents. Nothing to configure: add a cluster from your kubeconfig, vigie finds what it runs.
 
@@ -103,16 +105,24 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
 { "global": { "ctrl-alt-k": { "command": "tab.new", "args": { "mod": "vigie", "name": "Clusters" } } } }
 ```
 
+![](docs/overview.png)
+
 - **Tree**: your clusters (stage colour, how many things need a look), then this repo's apps, the other Argo CD apps,
   and namespaces → workloads. The filter narrows apps, namespaces and workloads.
 - **Needs a look**: apps not synced or healthy, failing workloads and pods, the last hour's warnings, nodes.
 - **App**: sync and health, the last sync, what's wrong (opened by itself when it isn't healthy), CPU and memory of
   its workloads, its resources (a workload opens it, anything else shows the object), its history. **Refresh**,
   **Sync**, **Ask agent**.
+
+  ![](docs/app.png)
+
 - **Workload**: CPU, memory and restarts, its pods (click for their logs, right-click to delete one), **the metrics it
   exposes itself** (click one to chart it: a rate for counters, p95 for histograms), events. **Logs**, **Restart**.
 - **Logs**: merged from all the workload's pods, following; **History** asks Loki or VictoriaLogs instead. A filter, a
   time range, click a line to copy it.
+
+  ![](docs/logs.png)
+
 - **Metrics / Logs queries**: PromQL or LogQL, charted.
 - **Ask agent**: your question, with what vigie found (and the crashed containers' last lines, on local/dev/test
   clusters only), starts an agent in its own tab, or goes to one running in the space.

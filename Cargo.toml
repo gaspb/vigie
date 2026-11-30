@@ -5,6 +5,7 @@ edition = "2024"
 description = "Your Kubernetes clusters, Argo CD apps, metrics and logs: a herdr panel for you, a CLI for your agents"
 keywords = ["kubernetes", "argocd", "prometheus", "loki", "cli"]
 categories = ["command-line-utilities"]
+exclude = ["docs/", ".github/"]
 license = "MIT"
 repository = "https://github.com/gaspb/vigie"
 
