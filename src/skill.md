@@ -14,6 +14,10 @@ right context, knows where Prometheus and Loki are, and puts what's wrong first.
   live from the pods; `--history` from Loki or VictoriaLogs (older lines, pods that are gone).
 - `vigie promql '<query>' [--since 1h]` · last/min/max per series (`--json` for the points).
   Containers: `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` (labels namespace, pod, container).
+- `vigie watch [<rev>]` · after you push: follows the commit (HEAD by default) to every non-prod cluster: CI checks,
+  deployed by Argo CD, rolled out, healthy for 2 minutes. Exit 0 once it's live, 1 when it failed (the pod's problem
+  and last log lines printed), 2 at `--timeout` (30m). Run it in the background after a push the user wants live;
+  `--once` tells where it is now. `-c <cluster>` for a prod one.
 - `vigie alerts` · what's alerting now: apps degraded or failing to sync, failing workloads, firing Prometheus alerts.
 - `vigie dashboards` · the cluster's Grafana dashboards: all of Grafana's when it's connected (GRAFANA `connected` in
   `vigie ls`), else the ones provisioned in the cluster. `vigie dashboard "<title>" --for deploy/api -n ns` runs one
