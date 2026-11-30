@@ -1,7 +1,7 @@
 // The tabs' bodies: a cluster's overview, an app, a workload, logs, a query, an object, adding a cluster.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, TextView, Scrollbar, v_virtual_list } from "gpui-base";
-import { barChart, seriesCharts, fmt, tint, clock } from "./chart.js";
+import { barChart, seriesCharts, fmt, tint, clock, grafanaUnit } from "./chart.js";
 import { askBar } from "./ask.js";
 
 export const RANGES = ["15m", "1h", "6h", "24h"];
@@ -155,6 +155,7 @@ export function overviewBody(view, tab, t) {
     ], [
       view.button(`vigie-ov-promql-${tab.id}`, "Metrics", (cx) => view.openQuery(tab.cluster, "promql", cx), { t, disabled: !c?.metrics }),
       view.button(`vigie-ov-logql-${tab.id}`, "Logs", (cx) => view.openQuery(tab.cluster, "logql", cx), { t, disabled: !c?.logs }),
+      view.button(`vigie-ov-dash-${tab.id}`, "Dashboards", (cx) => view.openDashboards(tab.cluster, cx), { t, disabled: !c?.metrics }),
       view.button(`vigie-ov-disc-${tab.id}`, "Discover again", (cx) => view.rediscover(tab.cluster, cx), { t }),
       view.button(`vigie-ov-reload-${tab.id}`, "↻", (cx) => view.loadOverview(tab.cluster, cx), { t }),
     ]))
@@ -250,6 +251,7 @@ export function workloadBody(view, tab, t) {
   const w = d.workload, c = view.cluster(tab.cluster), m = tab.metrics;
   const own = m?.own_metrics ?? [];
   const range = tab.range ?? "1h";
+  const dashes = (view.state(tab.cluster).dashboards?.list ?? []).filter((x) => x.scope === "workload" || x.scope === "pod");
   return v_flex().size_full().min_h(0)
     .child(toolbar(t, [
       chip(t, w.kind, t.muted),
@@ -294,6 +296,11 @@ export function workloadBody(view, tab, t) {
             .bg(on ? tint(t.accent, "26") : t.raised).text_color(on ? t.accent : x.runtime ? t.dim : t.muted).hover((s) => s.bg(t.hover))
             .tooltip(x.query).on_click((_e, cx) => view.toggleChart(tab, x, cx)).child(x.name);
         })),
+      ])))
+      .when(Boolean(c?.metrics) && dashes.length > 0, (e) => e.child(section(t, `Grafana dashboards · ${dashes.length}`, [
+        h_flex().px(14).gap(6).flex_wrap().children(dashes.map((x, i) => div().id(`vigie-wl-dash-${tab.id}-${i}`).px(8).py(2).rounded(5).text_size(11.5).cursor_pointer()
+          .bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => view.openDashboard(tab.cluster, x, { namespace: w.namespace, kind: w.kind, name: w.name }, cx)).child(x.title))),
       ])))
       .when(d.events.length > 0, (e) => e.child(section(t, "Events", d.events.slice(0, 20).map((ev, i) => line(`vigie-wl-ev-${tab.id}-${i}`, t, [
         div().w(34).flex_none().text_size(11).text_color(t.dim).child(ev.age),
@@ -433,4 +440,60 @@ export function helpBody(view, t) {
     .child(div().font_semibold().pb(6).child("Keys"))
     .children(keys.map(([k, what], i) => h_flex().id(`vigie-key-${i}`).gap(12).child(div().w(170).flex_none().text_color(t.accent).child(k)).child(div().text_color(t.muted).child(what))))
     .child(div().pt(14).text_color(t.muted).child("Your agents use the same clusters from the terminal: `vigie --skill` tells them how."));
+}
+
+// ── Grafana dashboards ───────────────────────────────────────────────────
+
+const SCOPES = [["workload", "About a workload"], ["pod", "About a pod"], ["namespace", "About a namespace"], ["cluster", "The cluster"]];
+
+export function dashboardsBody(view, tab, t) {
+  const d = view.state(tab.cluster).dashboards;
+  if (!d?.list) return d?.error ? errorBox(view, t, `vigie-dl-err-${tab.id}`, d.error) : dimText(t, "Looking for dashboards…");
+  const f = (tab.filter ?? "").toLowerCase();
+  const list = d.list.filter((x) => !f || x.title.toLowerCase().includes(f));
+  return v_flex().id(`vigie-dl-${tab.id}`).size_full().overflow_y_scroll().pb(16)
+    .child(toolbar(t, [div().font_semibold().child("Grafana dashboards"), div().text_size(11.5).text_color(t.dim).child(`${d.list.length} in ${tab.cluster}, read from the cluster`)],
+      [view.button(`vigie-dl-reload-${tab.id}`, "↻", (cx) => view.loadDashboards(tab.cluster, cx, true), { t })]))
+    .when(!d.list.length, (e) => e.child(dimText(t, "None found: vigie reads ConfigMaps labelled grafana_dashboard (kube-prometheus-stack, Grafana's sidecar) and grafana-operator's GrafanaDashboards.")))
+    .children(SCOPES.map(([scope, label]) => [scope, label, list.filter((x) => x.scope === scope)]).filter(([, , xs]) => xs.length).map(([scope, label, xs]) =>
+      section(t, `${label} · ${xs.length}`, xs.map((x, i) => line(`vigie-dl-${tab.id}-${scope}-${i}`, t, [
+        div().w(380).flex_none().truncate().font_semibold().child(x.title),
+        div().w(70).flex_none().text_size(11).text_color(t.dim).child(`${x.panels} panels`),
+        div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(x.vars.map((v) => `$${v}`).join(" ")),
+      ], (cx) => view.openDashboard(tab.cluster, x, null, cx))))));
+}
+
+function panelCard(id, p, t) {
+  const format = grafanaUnit(p.unit, p.title);
+  const big = ["stat", "gauge", "bargauge", "singlestat"].includes(p.kind);
+  const palette = [t.accent, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi4];
+  const card = v_flex().id(id).flex_1().min_w(0).p(10).gap(8).rounded(8).border_1().border_color(t.border)
+    .child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(p.title || "untitled"))
+      .when(p.more > 0, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(`+${p.more} more`))));
+  if (p.error) return card.child(div().text_size(11).text_color(t.ansi1).child(p.error));
+  if (!p.series.length) return card.child(div().text_size(11).text_color(t.dim).child("no data"));
+  if (big) {
+    return card.child(h_flex().gap(16).flex_wrap().children(p.series.slice(0, 4).map((s, i) => v_flex().min_w(0)
+      .child(div().text_size(20).font_semibold().text_color(palette[i % palette.length]).child(format(s.points.at(-1)?.[1])))
+      .child(div().text_size(10.5).text_color(t.dim).truncate().child(s.name)))));
+  }
+  return card.children(p.series.slice(0, 4).map((s, i) => barChart(`${id}-${i}`, s.points, { t, title: s.name, format, height: 34, color: palette[i % palette.length], bare: true })));
+}
+
+export function dashboardBody(view, tab, t) {
+  const d = tab.data, ctx = tab.ctx;
+  const about = ctx ? `${ctx.kind ? `${ctx.kind} ${ctx.name} · ` : ""}${ctx.namespace ?? ""}` : "every namespace";
+  const panels = d?.panels ?? [];
+  const rows = [];
+  for (let i = 0; i < panels.length; i += 2) rows.push(panels.slice(i, i + 2));
+  return v_flex().size_full().min_h(0)
+    .child(toolbar(t, [div().font_semibold().truncate().child(tab.title), div().text_size(11.5).text_color(t.dim).child(about)], [
+      seg(`vigie-db-range-${tab.id}`, t, RANGES, tab.range, (r, cx) => { tab.range = r; view.loadDashboard(tab, cx); }),
+      view.button(`vigie-db-reload-${tab.id}`, "↻", (cx) => view.loadDashboard(tab, cx), { t }),
+    ]))
+    .child(v_flex().id(`vigie-db-body-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().p(12).gap(10)
+      .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-db-err-${tab.id}`, tab.error)))
+      .when(!d && !tab.error, (e) => e.child(dimText(t, "Running its queries…")))
+      .children(rows.map((pair, r) => h_flex().gap(10).items_start().children(pair.map((p, k) => panelCard(`vigie-db-${tab.id}-${r * 2 + k}`, p, t)))
+        .when(pair.length === 1, (e) => e.child(div().flex_1())))));
 }

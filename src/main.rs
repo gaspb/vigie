@@ -1,5 +1,6 @@
 mod argo;
 mod config;
+mod dashboards;
 mod discover;
 mod kube;
 mod obs;
@@ -137,6 +138,24 @@ enum Cmd {
         target: String,
         #[arg(short, long)]
         namespace: Option<String>,
+    },
+    /// The cluster's Grafana dashboards (from ConfigMaps labelled grafana_dashboard, or grafana-operator).
+    Dashboards {
+        /// Only those about a workload or a pod.
+        #[arg(long)]
+        workloads: bool,
+    },
+    /// A Grafana dashboard's panels, for a workload (deploy/api -n ns) or a namespace: the last value of each series.
+    Dashboard {
+        /// Its title (or part of it), uid or id.
+        name: String,
+        /// The workload its variables are filled for: deploy/api, sts/db.
+        #[arg(long = "for")]
+        target: Option<String>,
+        #[arg(short, long)]
+        namespace: Option<String>,
+        #[arg(long, default_value = "1h")]
+        since: String,
     },
     /// Ask Argo CD to compare an app with git again.
     Refresh {
@@ -956,6 +975,109 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 return print_json(&report);
             }
             print!("{}", report.text());
+            Ok(())
+        }
+        Cmd::Dashboards { workloads } => {
+            let (_, _, client) = client(cluster).await?;
+            let all = dashboards::list(&client).await?;
+            let shown: Vec<&dashboards::Dashboard> = if workloads {
+                dashboards::for_workload(&all)
+            } else {
+                all.iter().collect()
+            };
+            if json_out {
+                return print_json(
+                    &shown
+                        .iter()
+                        .map(|d| dashboards::summary(d))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if shown.is_empty() {
+                println!(
+                    "no Grafana dashboard found (ConfigMaps labelled grafana_dashboard, or GrafanaDashboard resources)"
+                );
+            }
+            let mut rows = vec![vec![
+                "TITLE".into(),
+                "ABOUT".into(),
+                "PANELS".into(),
+                "VARIABLES".into(),
+            ]];
+            for d in shown {
+                rows.push(vec![
+                    d.title.clone(),
+                    d.scope.into(),
+                    d.panels.len().to_string(),
+                    d.vars
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ]);
+            }
+            table(&rows);
+            Ok(())
+        }
+        Cmd::Dashboard {
+            name,
+            target,
+            namespace,
+            since,
+        } => {
+            let (_, c, client) = client(cluster).await?;
+            let ep = c
+                .metrics
+                .as_ref()
+                .context("no metrics backend in this cluster (`vigie discover` looks again)")?;
+            let d = dashboards::load(&client, &name).await?;
+            let workload = match target.as_deref() {
+                Some(t) => Some(
+                    workloads::parse_kind(t)
+                        .context("--for takes kind/name: deploy/api, sts/db")?,
+                ),
+                None => None,
+            };
+            let vars = dashboards::context(namespace.as_deref(), workload);
+            let out =
+                dashboards::render(&client, ep, &d, &vars, kube::parse_duration(&since)?).await;
+            if json_out {
+                return print_json(&out);
+            }
+            println!("{}", d.title);
+            for p in out["panels"].as_array().into_iter().flatten() {
+                let unit = p["unit"].as_str().unwrap_or("");
+                println!(
+                    "\n  {}{}",
+                    p["title"].as_str().unwrap_or(""),
+                    if unit.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({unit})")
+                    }
+                );
+                if let Some(e) = p["error"].as_str() {
+                    println!("    ✗ {e}");
+                }
+                let series = p["series"].as_array().cloned().unwrap_or_default();
+                if series.is_empty() && p["error"].is_null() {
+                    println!("    no data");
+                }
+                for s in series {
+                    let last = s["points"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                        .and_then(|p| p[1].as_f64());
+                    println!(
+                        "    {}  {}",
+                        last.map_or("-".into(), fmt_num),
+                        s["name"].as_str().unwrap_or("")
+                    );
+                }
+                if p["more"].as_u64().unwrap_or(0) > 0 {
+                    println!("    … and {} more", p["more"]);
+                }
+            }
             Ok(())
         }
         Cmd::Refresh { app, hard } => {

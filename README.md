@@ -11,6 +11,9 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
 - **What's wrong first.** Failing pods and workloads, apps not synced or healthy, recent warnings, before anything else.
   `vigie why <app>` puts Argo CD's status, the failing pods, their last log lines before the crash and the warnings
   in one answer.
+- **Your Grafana dashboards, without Grafana.** The dashboards provisioned in the cluster (kube-prometheus-stack's,
+  your own ConfigMaps, grafana-operator's) run against its Prometheus, their variables filled for the workload you're
+  looking at.
 - **Your repo's apps.** The Argo CD apps that deploy the repo you're in (by git remote, image or name) come first.
 - **Built for agents.** Every command takes `--json`; `vigie --skill` tells an agent how to use it. Changes (sync,
   restart) on a prod cluster need its name, and the guide tells agents never to add it on their own.
@@ -49,6 +52,8 @@ vigie workloads [-n ns]      Deployments, StatefulSets, DaemonSets, CronJobs
 vigie pods [-n ns] [-l sel]  pods, problems first
 vigie logs <app | deploy/api -n ns | pod -n ns> [--since 15m] [--grep x] [--previous] [--history]
 vigie events [-n ns] [--name x] [-w]
+vigie dashboards [--workloads]          the cluster's Grafana dashboards
+vigie dashboard <title> [--for deploy/api -n ns] [--since 1h]   a dashboard's panels, last value per series
 vigie promql '<query>' [--since 1h]
 vigie logql '<query>' [--since 1h]
 vigie refresh <app> [--hard]           ask Argo CD to compare with git again
@@ -123,6 +128,13 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
 
   ![](docs/logs.png)
 
+- **Grafana dashboards**: a workload lists the dashboards about a workload or a pod (kube-prometheus-stack's Compute
+  Resources and Networking ones, or yours); one opens with its variables filled for it. **Dashboards** on a cluster
+  lists them all. They're read from ConfigMaps labelled `grafana_dashboard` and grafana-operator's GrafanaDashboards,
+  so no Grafana URL or token; Prometheus panels are shown, Loki ones aren't yet.
+
+  ![](docs/dashboard.png)
+
 - **Metrics / Logs queries**: PromQL or LogQL, charted.
 - **Ask agent**: your question, with what vigie found (and the crashed containers' last lines, on local/dev/test
   clusters only), starts an agent in its own tab, or goes to one running in the space.
@@ -147,6 +159,7 @@ The token is in `~/.local/state/vigie/serve.json`, readable only by you.
 | `POST /clusters/:c/workloads/:kind/:ns/:name/restart` `{confirm}` · `DELETE /clusters/:c/pods/:ns/:pod?confirm=` | |
 | `POST /clusters/:c/promql` · `/logql` `{query, range, step?, limit?}` | |
 | `GET /clusters/:c/why?app=` or `?kind=&ns=&name=` | the report `vigie why` prints |
+| `GET /clusters/:c/dashboards` · `POST /clusters/:c/dashboards/render` `{id, namespace?, kind?, name?, range?}` | Grafana dashboards found in the cluster; one's panels, run |
 | `GET /clusters/:c/object?group=&kind=&ns=&name=` | an object as JSON (Secrets show their keys only) |
 
 Updates: the engine looks for a newer release twice a day (`VIGIE_NO_UPDATE_CHECK=1` turns that off) and the panel

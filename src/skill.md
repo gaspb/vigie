@@ -14,6 +14,8 @@ right context, knows where Prometheus and Loki are, and puts what's wrong first.
   live from the pods; `--history` from Loki or VictoriaLogs (older lines, pods that are gone).
 - `vigie promql '<query>' [--since 1h]` · last/min/max per series (`--json` for the points).
   Containers: `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` (labels namespace, pod, container).
+- `vigie dashboards` · the Grafana dashboards provisioned in the cluster. `vigie dashboard "<title>" --for deploy/api -n ns`
+  runs one with its variables filled for that workload (last value per series; `--json` for the points).
 - `vigie logql '<query>' [--since 1h]` · the log backend's language (LogQL for Loki, LogsQL for VictoriaLogs).
 - `--json` on any command gives structured output.
 

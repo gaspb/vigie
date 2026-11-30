@@ -2,7 +2,7 @@
 //! request, one per user, stops after an hour without requests.
 
 use crate::config::{self, Cluster};
-use crate::{argo, discover, kube as k, obs, repo, why, workloads};
+use crate::{argo, dashboards, discover, kube as k, obs, repo, why, workloads};
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -538,6 +538,48 @@ async fn object(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
     Ok(Json(o))
 }
 
+async fn list_dashboards(State(e): State<Shared>, Path(name): Path<String>) -> R {
+    let (_, client) = e.cluster(&name).await?;
+    let all = dashboards::list(&client).await?;
+    Ok(Json(
+        json!({ "dashboards": all.iter().map(dashboards::summary).collect::<Vec<_>>() }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RenderReq {
+    id: String,
+    namespace: Option<String>,
+    kind: Option<String>,
+    name: Option<String>,
+    range: Option<String>,
+}
+
+async fn render_dashboard(
+    State(e): State<Shared>,
+    Path(name): Path<String>,
+    Json(r): Json<RenderReq>,
+) -> R {
+    let (c, client) = e.cluster(&name).await?;
+    let ep = c
+        .metrics
+        .as_ref()
+        .ok_or_else(|| bad("no metrics backend found in this cluster"))?;
+    let d = dashboards::load(&client, &r.id).await?;
+    let range = r
+        .range
+        .as_deref()
+        .map(k::parse_duration)
+        .transpose()
+        .map_err(|e| bad(e.to_string()))?
+        .unwrap_or(3600);
+    let workload = r.kind.as_deref().zip(r.name.as_deref());
+    let vars = dashboards::context(r.namespace.as_deref(), workload);
+    Ok(Json(
+        dashboards::render(&client, ep, &d, &vars, range).await,
+    ))
+}
+
 async fn auth(State(e): State<Shared>, req: Request, next: Next) -> Response {
     let allowed = {
         let header = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
@@ -611,6 +653,8 @@ pub fn run() -> Result<()> {
             .route(&format!("{c}/logql"), post(logql))
             .route(&format!("{c}/why"), get(diagnose))
             .route(&format!("{c}/object"), get(object))
+            .route(&format!("{c}/dashboards"), get(list_dashboards))
+            .route(&format!("{c}/dashboards/render"), post(render_dashboard))
             .layer(middleware::from_fn_with_state(engine.clone(), auth))
             .with_state(engine.clone());
         eprintln!("vigie serve {VERSION} on {}", info.url);
