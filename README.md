@@ -181,8 +181,10 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
   ![](docs/dashboard.png)
 
 - **Metrics / Logs queries**: PromQL or LogQL, charted.
-- **Ask agent**: your question, with what vigie found (and the crashed containers' last lines, on local/dev/test
-  clusters only), starts an agent in its own tab, or goes to one running in the space.
+- **Ask agent**: your question, and what goes along in parts you see and switch on or off: what vigie found, the
+  crashed containers' last lines (on by default on local/dev/test clusters only), the alert or the commit's steps, a
+  screenshot of the panel. It starts an agent in the herdr space of the repo behind it (the one its image is named
+  after, then its Argo CD source), or here, or goes to an agent already running there.
 - **Alerts** (● in the header): what alerts now. **Show in the status bar** puts vigie beside herdr's status bar
   (in a copy of a shipped layout: herdr's are read-only), where it keeps watching with the panel closed.
 - **No cluster yet**: the panel lists your kubeconfig's contexts; one click adds one, and discovery runs in the

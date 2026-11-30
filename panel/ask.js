@@ -1,11 +1,13 @@
-// Asking an agent about what you're looking at: your question, then what the agent needs (the
-// cluster and its stage, the app or workload, what's wrong with it, how to look further with the
-// vigie CLI). A new agent in its own tab by default; Tab picks another, or one running in this
-// space. Log lines only go along from local/dev/test clusters, unless picked by hand.
-import { div } from "gpui-kit";
-import { h_flex, Input } from "gpui-base";
-import { agents, hc, knownAgents, run, spaces } from "herdr";
+// Asking an agent about what you're looking at: your question, then what goes along, in parts you
+// can see and switch off (what vigie found, log lines, a screenshot of the panel, how to look
+// further with the vigie CLI). A new agent in the space of the repo behind it, or here, or one
+// already running. Log lines only go along from local/dev/test clusters, unless picked by hand
+// or switched on.
+import { div, image } from "gpui-kit";
+import { v_flex, h_flex, Textarea } from "gpui-base";
+import { agents, hc, knownAgents, run, spaces, exec, appHome } from "herdr";
 import { call } from "./api.js";
+import { copyable } from "./views.js";
 
 /**
  * New agents in each space that has the repo behind what's asked about (its code, then its
@@ -69,16 +71,29 @@ export function nextTarget(view, a) {
   view.askChoice = a.targets[a.at].key;
 }
 
+const SHOTS = "data/vigie-shots";
+
+/** The panel as it looks now, before the composer covers it: a file the agent can open. */
+async function screenshot() {
+  const dir = `${appHome()}/${SHOTS}`, name = `ask-${Date.now()}.png`;
+  await exec("sh", ["-c", `mkdir -p '${dir}' && ls -t '${dir}'/*.png 2>/dev/null | tail -n +20 | xargs rm -f`]);
+  const r = await exec("herdr-app", ["shot", `${dir}/${name}`], { timeout: 8000 });
+  return r.code === 0 ? { path: `${dir}/${name}`, rel: `${SHOTS}/${name}` } : null;
+}
+
 export function openAsk(view, tab, cx) {
   const list = targets(view);
   if (!list.length && view.installedAgents) { view.flash("No agent found: install one (Claude Code, Codex…) or start one in a pane", cx); return; }
-  tab.ask = { targets: list, at: Math.max(0, list.findIndex((x) => x.key === view.askChoice)), sending: false, homes: [] };
-  loadAgents(view, cx);
-  findHome(view, tab, cx);
   if ((tab.kind === "app" || tab.kind === "workload") && !tab.why) view.loadWhy(tab, cx);
-  view.askInput.set_value("");
-  view.askInput.focus();
-  cx.notify();
+  cx.spawn(async (cx) => {
+    const shot = await screenshot().catch(() => null);
+    tab.ask = { targets: list, at: Math.max(0, list.findIndex((x) => x.key === view.askChoice)), sending: false, homes: [], flip: new Set(), preview: false, shot };
+    loadAgents(view, cx);
+    findHome(view, tab, cx);
+    view.askInput.set_value("");
+    view.askInput.focus();
+    cx.notify();
+  });
 }
 
 export function closeAsk(_view, tab, cx) {
@@ -95,59 +110,77 @@ function subject(tab) {
   if (tab.kind === "query") return `this ${tab.lang === "promql" ? "PromQL" : "log"} query`;
   if (tab.kind === "alert") return `the Prometheus alert \`${tab.alertname}\`${tab.ns ? ` in namespace ${tab.ns}` : ""}`;
   if (tab.kind === "deploy" && tab.askFollow) return `my commit's way to the Argo CD app \`${tab.askFollow.app}\``;
+  if (tab.kind === "dashboard") return `the Grafana dashboard \`${tab.title}\``;
   return "the cluster";
 }
 
-/** The question, then what the agent needs to answer it. */
-export function context(view, tab, question) {
+const block = (title, lines) => [title, "```", ...lines, "```"].join("\n");
+
+/**
+ * What goes along, in parts: `{id, label, text, on, fixed?, why?}`. `on` is the default: log
+ * lines and pod output stay out on clusters that aren't local/dev/test (`why` says so).
+ */
+export function contextParts(view, tab) {
   const c = view.cluster(tab.cluster) ?? {};
   const safe = SAFE.includes(c.stage);
-  const parts = [question.trim() || "What's wrong here, and how do I fix it?", "",
-    `Context from the vigie panel: ${subject(tab)}, on cluster \`${tab.cluster}\` (stage ${c.stage ?? "?"}, kubeconfig context ${c.context ?? "?"}).`];
+  const notSafe = safe ? null : `${c.stage ?? "this"} cluster`;
+  const out = [{ id: "where", fixed: true, on: true, label: "Where",
+    text: `Context from the vigie panel: ${subject(tab)}, on cluster \`${tab.cluster}\` (stage ${c.stage ?? "?"}, kubeconfig context ${c.context ?? "?"}).` }];
   const why = tab.why?.report;
   if (why) {
-    parts.push("", `What vigie found (${why.subject}):`, ...(why.findings.length ? why.findings.map((f) => `- ${f.level}: ${f.text}`) : ["- nothing wrong"]));
-    if (why.logs?.length && safe) {
-      for (const e of why.logs) parts.push("", `Last lines of ${e.pod}/${e.container}${e.previous ? " before its last restart" : ""}:`, "```", ...e.lines, "```");
-    } else if (why.logs?.length) parts.push("", `(Log lines left out: ${c.stage} cluster. Read them yourself with \`vigie logs\`.)`);
+    out.push({ id: "found", label: "What vigie found", on: true,
+      text: [`What vigie found (${why.subject}):`, ...(why.findings.length ? why.findings.map((f) => `- ${f.level}: ${f.text}`) : ["- nothing wrong"])].join("\n") });
+    if (why.logs?.length) {
+      out.push({ id: "crash", label: `Last lines (${why.logs.length} container${why.logs.length === 1 ? "" : "s"})`, on: safe, why: notSafe,
+        text: why.logs.map((e) => block(`Last lines of ${e.pod}/${e.container}${e.previous ? " before its last restart" : ""}:`, e.lines)).join("\n\n") });
+    }
   }
   if (tab.kind === "app" && tab.detail?.app) {
     const a = tab.detail.app;
-    parts.push("", `Argo CD: ${a.sync} · ${a.health}; source ${a.sources?.[0] ?? "?"} ${a.path ?? ""} @ ${a.target_revision ?? "?"}, synced to ${a.revision ?? "?"}.`);
+    out.push({ id: "argo", label: "Argo CD status", on: true,
+      text: `Argo CD: ${a.sync} · ${a.health}; source ${a.sources?.[0] ?? "?"} ${a.path ?? ""} @ ${a.target_revision ?? "?"}, synced to ${a.revision ?? "?"}.` });
   }
-  if (tab.kind === "alert") {
-    for (const x of (tab.instances ?? []).slice(0, 5)) {
+  if (tab.kind === "alert" && tab.instances?.length) {
+    out.push({ id: "alert", label: `Firing (${tab.instances.length})`, on: true, text: tab.instances.slice(0, 5).map((x) => {
       const l = x.labels ?? {}, an = x.annotations ?? {};
-      parts.push("", `Firing since ${x.active_at ?? "?"}${x.value ? `, value ${x.value}` : ""}: ${an.summary ?? an.description ?? ""}`,
-        `Labels: ${Object.entries(l).map(([k, v]) => `${k}=${v}`).join(", ")}`);
-      if (an.runbook_url) parts.push(`Runbook: ${an.runbook_url}`);
-    }
+      return [`Firing since ${x.active_at ?? "?"}${x.value ? `, value ${x.value}` : ""}: ${an.summary ?? an.description ?? ""}`,
+        `Labels: ${Object.entries(l).map(([k, v]) => `${k}=${v}`).join(", ")}`, an.runbook_url ? `Runbook: ${an.runbook_url}` : ""].filter(Boolean).join("\n");
+    }).join("\n\n") });
   }
   const d = tab.kind === "deploy" && tab.askFollow && view.deploys;
   if (d) {
     const f = tab.askFollow;
-    parts.push("", `Commit ${d.commit.short} "${d.commit.subject}" (this repo), followed by \`vigie watch\`:`,
-      ...f.steps.filter((s) => s.state !== "skipped").map((s) => `- ${s.name}: ${s.state}${s.detail ? ` (${s.detail})` : ""}`));
-    if (f.evidence.length && safe) parts.push("", "What vigie saw:", "```", ...f.evidence, "```");
-    else if (f.evidence.length) parts.push("", `(Pod output left out: ${c.stage} cluster. Read it yourself with \`vigie logs\`.)`);
+    out.push({ id: "deploy", label: "Its steps", on: true, text: [`Commit ${d.commit.short} "${d.commit.subject}" (this repo), followed by \`vigie watch\`:`,
+      ...f.steps.filter((s) => s.state !== "skipped").map((s) => `- ${s.name}: ${s.state}${s.detail ? ` (${s.detail})` : ""}`)].join("\n") });
+    if (f.evidence.length) out.push({ id: "evidence", label: "Pod output", on: safe, why: notSafe, text: block("What vigie saw:", f.evidence) });
+  }
+  if (tab.kind === "query" && tab.inputState) out.push({ id: "query", label: "The query", on: true, text: block("Query:", [tab.inputState.value()]) });
+  if (tab.kind === "logs" && tab.pickedLines?.length) {
+    const picked = tab.pickedLines;
+    out.push({ id: "picked", label: `Picked lines (${picked.length})`, on: true,
+      text: block(`The log lines I picked (${picked.length}${picked.length > 300 ? ", the first 300" : ""}):`, picked.slice(0, 300)) });
+  } else if (tab.kind === "logs" && tab.lines?.length) {
+    out.push({ id: "lines", label: "Last 30 lines", on: safe, why: notSafe, text: block("Last log lines:", tab.lines.slice(-30).map((l) => `${l.pod ?? ""} ${l.line}`)) });
   }
   const home = tab.ask?.targets[tab.ask.at]?.home;
-  if (home) parts.push("", home.why === "source" ? `You're in the repo with its manifests (${home.repo}).` : `You're in its repo (${home.repo}).`);
-  if (tab.kind === "query" && tab.inputState) parts.push("", "Query:", "```", tab.inputState.value(), "```");
-  if (tab.kind === "logs" && tab.pickedLines?.length) {
-    // Picked by hand: they go along whatever the stage.
-    const picked = tab.pickedLines;
-    parts.push("", `The log lines I picked (${picked.length}${picked.length > 300 ? ", the first 300" : ""}):`, "```", ...picked.slice(0, 300), "```");
-  } else if (tab.kind === "logs" && safe && tab.lines?.length) {
-    parts.push("", "Last log lines:", "```", ...tab.lines.slice(-30).map((l) => `${l.pod ?? ""} ${l.line}`), "```");
-  }
+  if (home) out.push({ id: "repo", fixed: true, on: true, label: "Its repo", text: home.why === "source" ? `You're in the repo with its manifests (${home.repo}).` : `You're in its repo (${home.repo}).` });
+  if (tab.ask?.shot) out.push({ id: "shot", label: "Screenshot", on: true, text: `A screenshot of what I'm looking at in the vigie panel: ${tab.ask.shot.path}` });
   const w = tab.kind === "alert" ? view.labeled(tab.cluster, tab.instances?.[0]?.labels ?? {}) : null;
   const target = tab.kind === "app" ? tab.name : tab.kind === "deploy" && tab.askFollow ? tab.askFollow.app
     : tab.wkind ? `${shortKind(tab.wkind)}/${tab.name} -n ${tab.ns}` : w?.kind ? `${shortKind(w.kind)}/${w.name} -n ${w.ns}` : null;
-  parts.push("", `You can look yourself with the vigie CLI (\`vigie --skill\` explains it; it already knows this cluster as \`${tab.cluster}\`)` +
-    (target ? `: start with \`vigie -c ${tab.cluster} why ${target}\`, then \`vigie -c ${tab.cluster} logs ${target}\`.` : "."));
-  parts.push("Don't sync, restart or change anything in the cluster unless I ask.");
-  return parts.join("\n");
+  out.push({ id: "how", fixed: true, on: true, label: "How to look further",
+    text: `You can look yourself with the vigie CLI (\`vigie --skill\` explains it; it already knows this cluster as \`${tab.cluster}\`)` +
+      (target ? `: start with \`vigie -c ${tab.cluster} why ${target}\`, then \`vigie -c ${tab.cluster} logs ${target}\`.` : ".") +
+      "\nDon't sync, restart or change anything in the cluster unless I ask." });
+  return out;
+}
+
+const isOn = (a, p) => p.fixed || (a?.flip.has(p.id) ? !p.on : p.on);
+
+/** The question, then what goes along. */
+export function context(view, tab, question) {
+  const parts = contextParts(view, tab).filter((p) => isOn(tab.ask, p));
+  return [question.trim() || "What's wrong here, and how do I fix it?", ...parts.map((p) => p.text)].join("\n\n");
 }
 
 export const shortKind = (k) => ({ Deployment: "deploy", StatefulSet: "sts", DaemonSet: "ds", CronJob: "cj" })[k] ?? k;
@@ -181,30 +214,59 @@ export function sendAsk(view, tab, cx) {
 }
 
 function targetName(target) {
-  if (!target) return "looking for agents…";
   const home = target.home;
-  if (target.fresh) return home ? `new ${target.fresh.name} in ${home.space.name}${home.why === "source" ? " (manifests)" : ""}` : `new ${target.fresh.name} tab here`;
+  if (target.fresh) return home ? `New ${target.fresh.name} in ${home.space.name}${home.why === "source" ? " (manifests)" : ""}` : `New ${target.fresh.name} here`;
   const g = target.agent;
   return `${g.app ?? g.title ?? "agent"} · ${g.tab_name ?? g.address}${g.status ? ` · ${g.status}` : ""}`;
 }
 
 function about(view, tab) {
   const n = tab.kind === "logs" ? tab.picked?.size ?? 0 : 0;
-  if (!n) return `about ${tab.title}`;
-  const stage = view.cluster(tab.cluster)?.stage;
-  return `about ${n} picked entr${n === 1 ? "y" : "ies"}${SAFE.includes(stage) ? "" : ` (they go along, on ${stage ?? "this cluster"})`}`;
+  return n ? `about ${n} picked entr${n === 1 ? "y" : "ies"}` : `about ${tab.title}`;
 }
 
+const pill = (id, t, text, on, onClick, color) => div().id(id).px(8).py(3).rounded(6).text_size(11.5).cursor_pointer()
+  .bg(on ? t.selected : t.background).border_1().border_color(on ? (color ?? t.accent) : t.border)
+  .text_color(on ? t.foreground : t.dim).hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)).child(text);
+
+/** The composer: question, where it goes, what goes along (each part on or off, all of it to read). */
 export function askBar(view, tab, t) {
-  const a = tab.ask, name = targetName(a.targets[a.at]);
-  return h_flex().h(40).flex_none().px(10).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border).key_context("VigieAsk")
-    .child(div().text_size(12).text_color(t.muted).child("Ask"))
-    .child(div().id(`vigie-ask-agent-${tab.id}`).px(8).py(2).rounded(5).text_size(12).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { nextTarget(view, a); cx.notify(); })
-      .child(a.targets.length > 1 ? `${name} ▾` : name))
-    .child(div().text_size(12).text_color(t.muted).child(about(view, tab)))
-    .when(Boolean(a.missing), (e) => e.child(div().id(`vigie-ask-missing-${tab.id}`).text_size(11).text_color(t.dim).child(`no space has ${a.missing}`)))
-    .child(h_flex().h(28).flex_1().min_w(120).px(8).items_center().rounded(6).border_1().border_color(t.accent).bg(t.background)
-      .child(Input.new(view.askInput).flex_1().h_full().text_size(12)))
-    .child(div().text_size(11).text_color(t.dim).child(a.sending ? "sending…" : "Enter · Tab another agent · Esc"));
+  const a = tab.ask, parts = contextParts(view, tab), font = view.font();
+  const label = (text) => div().w(44).flex_none().pt(4).text_size(11).text_color(t.dim).child(text);
+  const send = (cx) => sendAsk(view, tab, cx);
+  return v_flex().flex_none().px(12).py(10).gap(8).bg(t.raised).border_b(1).border_color(t.border).key_context("VigieAsk")
+    .on_key_down((e, cx) => {
+      if (["cmd-enter", "ctrl-enter", "secondary-enter"].includes(e.keystroke)) { send(cx); cx.stop_propagation(); }
+      else if (e.keystroke === "escape") { closeAsk(view, tab, cx); cx.stop_propagation(); }
+    })
+    .child(h_flex().gap(8).items_center()
+      .child(div().text_size(12.5).font_semibold().child("Ask an agent"))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(about(view, tab)))
+      .child(div().text_size(11).text_color(t.dim).child(a.sending ? "sending…" : "Ctrl+Enter to send · Esc")))
+    .child(div().rounded(6).border_1().border_color(t.accent).bg(t.background).px(8).py(4)
+      .child(Textarea.new(view.askInput).w_full().text_size(12.5)))
+    .child(h_flex().gap(6).items_start()
+      .child(label("To"))
+      .child(h_flex().flex_1().gap(6).flex_wrap().children(a.targets.length
+        ? a.targets.map((x, i) => pill(`vigie-ask-to-${tab.id}-${i}`, t, targetName(x), i === a.at, (cx) => { a.at = i; view.askChoice = x.key; cx.notify(); }))
+        : [div().text_size(11.5).text_color(t.dim).child("looking for agents…")]))
+      .when(Boolean(a.missing), (e) => e.child(div().pt(4).text_size(11).text_color(t.dim).child(`no space has ${a.missing} open`))))
+    .child(h_flex().gap(6).items_start()
+      .child(label("With"))
+      .child(h_flex().flex_1().gap(6).flex_wrap().children(parts.filter((p) => !p.fixed).map((p) => {
+        const on = isOn(a, p);
+        return pill(`vigie-ask-part-${tab.id}-${p.id}`, t, `${on ? "✓" : "○"} ${p.label}${!on && p.why ? ` · off: ${p.why}` : ""}`, on,
+          (cx) => { if (a.flip.has(p.id)) a.flip.delete(p.id); else a.flip.add(p.id); cx.notify(); });
+      })))
+      .when(Boolean(a.shot) && isOn(a, { id: "shot", on: true }), (e) => e.child(div().w(120).h(72).flex_none().rounded(4).overflow_hidden().border_1().border_color(t.border)
+        .child(image(a.shot.rel).size_full()))))
+    .when(a.preview, (e) => e.child(v_flex().id(`vigie-ask-preview-${tab.id}`).max_h(260).overflow_y_scroll().p(8).rounded(6).bg(t.background)
+      .border_1().border_color(t.border).font_family(font.font_family).text_size(11)
+      .child(copyable(`vigie-ask-text-${tab.id}`, context(view, tab, view.askInput.value())))))
+    .child(h_flex().gap(6).items_center()
+      .child(view.button(`vigie-ask-send-${tab.id}`, "Send", send, { t, primary: true, disabled: !a.targets.length }))
+      .child(view.button(`vigie-ask-preview-btn-${tab.id}`, a.preview ? "Hide what goes along" : "Show what goes along", (cx) => { a.preview = !a.preview; cx.notify(); }, { t }))
+      .child(view.button(`vigie-ask-copy-${tab.id}`, "Copy", (cx) => view.copy(context(view, tab, view.askInput.value()), "the question and its context", cx), { t }))
+      .child(div().flex_1())
+      .child(view.button(`vigie-ask-cancel-${tab.id}`, "Cancel", (cx) => closeAsk(view, tab, cx), { t })));
 }

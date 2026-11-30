@@ -2,7 +2,7 @@
 // workloads on the left; what needs a look, apps, workloads, logs and metrics on the right.
 // Open it as a tab: tab.new {mod: "vigie", name: "Clusters"}.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
+import { v_flex, h_flex, InputState, TextareaState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
 import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
@@ -34,7 +34,8 @@ export default class Vigie extends View {
     this.treeSel = null; this.ctx = null; this.origin = null; this.filter = "";
     this.filterInput = InputState.new({ placeholder: "Filter apps, namespaces, workloads…" });
     this.filterInput.on("change", (_e, cx) => { this.filter = this.filterInput.value().toLowerCase(); this.loadFiltered(cx); cx.notify(); });
-    this.askInput = InputState.new({ placeholder: "Your question (what vigie found goes along)" });
+    this.askInput = TextareaState.new({ placeholder: "Your question (what's below goes along)", rows: 2 });
+    this.askInput.set_auto_grow(2, 8);
     this.askInput.on("submit", (_e, cx) => { const t = this.activeTab(); if (t?.ask) sendAsk(this, t, cx); });
     this.confirmInput = InputState.new({ placeholder: "Type the cluster's name" });
     this.confirmInput.on("submit", (_e, cx) => { const t = this.activeTab(); if (t?.confirming) this.runConfirmed(t, this.confirmInput.value().trim(), cx); });
