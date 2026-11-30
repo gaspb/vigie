@@ -17,7 +17,8 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
   looking at.
 - **Alerts in herdr.** An app that degrades, a workload that starts failing, a Prometheus alert that fires: a toast in
   herdr (click it to open it), herdr's sound on prod, a count on the Dock icon. Optionally in the status bar, so it
-  watches while the panel is closed.
+  watches while the panel is closed. A Prometheus alert opens on what fires: since when, its summary and labels, its
+  runbook, and the workload or pod its labels name.
 - **Your repo's apps.** The Argo CD apps that deploy the repo you're in (by git remote, image or name) come first.
 - **Built for agents.** Every command takes `--json`; `vigie --skill` tells an agent how to use it. Changes (sync,
   restart) on a prod cluster need its name, and the guide tells agents never to add it on their own.
