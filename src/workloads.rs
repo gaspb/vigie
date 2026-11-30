@@ -324,6 +324,8 @@ pub fn pod_info(p: &Pod) -> PodInfo {
         .clone()
         .unwrap_or_else(|| st.phase.clone().unwrap_or_else(|| "Unknown".into()));
     let mut last_restart: Option<i64> = None;
+    // A container killed by a node or runtime restart ends as "Unknown": not the app's doing.
+    let mut last_crash: Option<i64> = None;
     for c in &spec.containers {
         let cs = statuses.iter().find(|s| s.name == c.name);
         let state = cs.and_then(|s| s.state.clone()).unwrap_or_default();
@@ -347,6 +349,9 @@ pub fn pod_info(p: &Pod) -> PodInfo {
         }
         if let Some(t) = last.as_ref().and_then(|l| secs(&l.finished_at)) {
             last_restart = Some(last_restart.map_or(t, |x| x.max(t)));
+            if last.as_ref().and_then(|l| l.reason.as_deref()) != Some("Unknown") {
+                last_crash = Some(last_crash.map_or(t, |x| x.max(t)));
+            }
         }
         containers.push(Container {
             name: c.name.clone(),
@@ -398,11 +403,14 @@ pub fn pod_info(p: &Pod) -> PodInfo {
             .iter()
             .find(|c| c.reason.as_deref() == Some(status.as_str()))
             .and_then(|c| match (&c.message, &c.last_reason) {
-                (_, Some(r)) if status == "CrashLoopBackOff" => Some(format!(
+                (_, Some(r)) if status == "CrashLoopBackOff" || status == "Error" => Some(format!(
                     "{r}, exit {} ({} restarts)",
                     c.last_exit_code.unwrap_or_default(),
                     c.restarts
                 )),
+                (Some(m), _) if status.contains("ImagePull") => {
+                    Some(format!("{}: {}", c.image, last_words(m)))
+                }
                 (Some(m), _) => Some(m.clone()),
                 (None, Some(r)) => Some(format!(
                     "last exit: {r} ({})",
@@ -416,14 +424,14 @@ pub fn pod_info(p: &Pod) -> PodInfo {
         })
     } else if phase == "Running" && ready < containers.len() && now() - created > 120 {
         Some(format!("{ready}/{} containers ready", containers.len()))
-    } else if last_restart.is_some_and(|t| now() - t < 3600) {
+    } else if let Some(t) = last_crash.filter(|t| now() - t < 3600) {
         let c = containers
             .iter()
-            .filter(|c| c.last_reason.is_some())
+            .filter(|c| c.last_reason.as_deref().is_some_and(|r| r != "Unknown"))
             .max_by_key(|c| c.restarts);
         Some(format!(
             "restarted {} ago{}",
-            age(now() - last_restart.unwrap()),
+            age(now() - t),
             c.and_then(|c| c.last_reason.clone())
                 .map(|r| format!(" ({r})"))
                 .unwrap_or_default()
@@ -553,6 +561,11 @@ pub async fn events(
         }
     }
     Ok(merged)
+}
+
+/// The end of a nested error (`…: failed to resolve reference "x": x: not found` → `not found`).
+fn last_words(m: &str) -> &str {
+    m.rsplit(": ").next().unwrap_or(m).trim()
 }
 
 /// An event's message without what changes on every repeat (container ids, pod uids).
@@ -745,11 +758,31 @@ pub async fn nodes(client: &kube::Client) -> Result<Vec<NodeInfo>> {
                     .collect(),
                 version: st.node_info.map(|i| i.kubelet_version).unwrap_or_default(),
                 cpu: alloc.get("cpu").map(|q| q.0.clone()),
-                memory: alloc.get("memory").map(|q| q.0.clone()),
+                memory: alloc.get("memory").map(|q| gib(&q.0)),
                 problems,
             }
         })
         .collect())
+}
+
+/// A memory quantity (`16473316Ki`, `8Gi`, `17179869184`) in GiB.
+fn gib(q: &str) -> String {
+    let (num, unit) = q.split_at(q.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(q.len()));
+    let scale = match unit {
+        "Ki" => 1024f64,
+        "Mi" => 1024f64.powi(2),
+        "Gi" => 1024f64.powi(3),
+        "Ti" => 1024f64.powi(4),
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "" => 1.0,
+        _ => return q.to_string(),
+    };
+    match num.parse::<f64>() {
+        Ok(n) => format!("{:.1} GiB", n * scale / 1024f64.powi(3)),
+        Err(_) => q.to_string(),
+    }
 }
 
 /// What needs a look in the whole cluster: nodes, pods and workloads with problems, recent warnings.
@@ -864,6 +897,57 @@ mod tests {
             ),
             "Back-off restarting failed container api in api-58d5c57859-bzrc5_payments"
         );
+    }
+
+    #[test]
+    fn a_node_restart_is_not_a_problem() {
+        let recent = k8s_openapi::jiff::Timestamp::from_second(now() - 120)
+            .unwrap()
+            .to_string();
+        let pod = |reason: &str| -> Pod {
+            serde_json::from_value(json!({
+                "metadata": { "name": "api-1", "creationTimestamp": "2026-01-01T00:00:00Z" },
+                "spec": { "containers": [{ "name": "api" }] },
+                "status": { "phase": "Running", "containerStatuses": [{
+                    "name": "api", "image": "", "imageID": "", "ready": true, "restartCount": 1,
+                    "state": { "running": {} },
+                    "lastState": { "terminated": { "exitCode": 255, "reason": reason, "finishedAt": recent } }
+                }] }
+            }))
+            .unwrap()
+        };
+        assert_eq!(pod_info(&pod("Unknown")).problem, None);
+        assert_eq!(pod_info(&pod("Unknown")).restarts, 1);
+        assert!(
+            pod_info(&pod("OOMKilled"))
+                .problem
+                .unwrap()
+                .contains("OOMKilled")
+        );
+    }
+
+    #[test]
+    fn image_pull_errors_say_which_image_and_why() {
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": { "name": "web-1" },
+            "spec": { "containers": [{ "name": "web", "image": "ghcr.io/acme/web:0.4.2" }] },
+            "status": { "phase": "Pending", "containerStatuses": [{
+                "name": "web", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "ImagePullBackOff", "message": "Back-off pulling image \"ghcr.io/acme/web:0.4.2\": ErrImagePull: rpc error: code = NotFound desc = failed to resolve reference \"ghcr.io/acme/web:0.4.2\": ghcr.io/acme/web:0.4.2: not found" } }
+            }] }
+        }))
+        .unwrap();
+        assert_eq!(
+            pod_info(&p).problem.unwrap(),
+            "ImagePullBackOff: ghcr.io/acme/web:0.4.2: not found"
+        );
+    }
+
+    #[test]
+    fn memory_in_gib() {
+        assert_eq!(gib("16473316Ki"), "15.7 GiB");
+        assert_eq!(gib("8Gi"), "8.0 GiB");
+        assert_eq!(gib("weird"), "weird");
     }
 
     #[test]
