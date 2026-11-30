@@ -5,7 +5,7 @@ import { barChart, lineChart, seriesCharts, fmt, tint, clock, grafanaUnit } from
 import { askBar } from "./ask.js";
 
 export const RANGES = ["15m", "1h", "6h", "24h"];
-const SINCE = ["5m", "15m", "1h", "6h", "24h"];
+export const SINCE = ["5m", "15m", "1h", "6h", "24h"];
 
 export function healthColor(t, h) {
   return { Healthy: t.ansi2, Synced: t.ansi2, Running: t.ansi2, Succeeded: t.ansi2, Completed: t.dim, Progressing: t.ansi4, Pending: t.ansi3,
@@ -45,9 +45,9 @@ function line(id, t, cells, onClick, onMenu) {
     .children(cells.filter(Boolean));
 }
 
-const dimText = (t, text) => div().px(14).py(4).text_size(12).text_color(t.dim).child(text);
+export const dimText = (t, text) => div().px(14).py(4).text_size(12).text_color(t.dim).child(text);
 
-function errorBox(view, t, id, message) {
+export function errorBox(view, t, id, message) {
   return v_flex().m(10).p(10).gap(6).rounded(8).border_1().border_color(tint(t.ansi1, "88")).bg(tint(t.ansi1, "14")).text_size(12)
     .child(copyable(`${id}-m`, message))
     .child(h_flex().child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(message, "the error", cx), { t })));
@@ -76,12 +76,12 @@ export function bars(view, tab, t) {
     .when(Boolean(tab.ask), (e) => e.child(askBar(view, tab, t)));
 }
 
-function toolbar(t, left, buttons) {
+export function toolbar(t, left, buttons) {
   return h_flex().min_h(44).flex_none().px(12).py(6).gap(8).items_center().flex_wrap().border_b(1).border_color(t.border)
     .children(left).child(div().flex_1()).children(buttons);
 }
 
-function seg(id, t, options, value, pick, label = (o) => o) {
+export function seg(id, t, options, value, pick, label = (o) => o) {
   return h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
     .children(options.map((o) => div().id(`${id}-${o}`).px(8).h(22).flex().items_center().rounded(5).text_size(11.5).cursor_pointer()
       .bg(o === value ? t.selected : t.raised).text_color(o === value ? t.foreground : t.muted)
@@ -333,84 +333,6 @@ export function workloadBody(view, tab, t) {
         div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${ev.object} · ${ev.message}`),
       ], (cx) => view.copy(ev.message, "the message", cx)).tooltip(ev.message))))));
 }
-
-// ── logs ─────────────────────────────────────────────────────────────────
-
-const lineColor = (t, l) => (/\b(error|fatal|panic|exception|fail(ed|ure)?)\b/i.test(l) ? t.ansi1 : /\bwarn(ing)?\b/i.test(l) ? t.ansi3 : t.foreground);
-
-/** A line as indented JSON when it is JSON (a structured logger's), else as it is. */
-function readable(line) {
-  const at = line.indexOf("{");
-  if (at < 0) return line;
-  try { return (at ? line.slice(0, at) + "\n" : "") + JSON.stringify(JSON.parse(line.slice(at)), null, 2); } catch { return line; }
-}
-
-export function logsBody(view, tab, t) {
-  const font = view.font(), c = view.cluster(tab.cluster), lines = tab.lines ?? [];
-  const pods = [...new Set(lines.map((l) => l.pod))];
-  const palette = [t.ansi4, t.ansi5, t.ansi6, t.ansi2, t.ansi3];
-  const podColor = (p) => palette[Math.max(0, pods.indexOf(p)) % palette.length];
-  const showPod = pods.length > 1 || lines.some((l) => l.container && l.container !== lines[0]?.container);
-  // Pods of one workload differ by their last part: `api-58d5c57859-bzrc5` shows as `…bzrc5`.
-  const podLabel = (p) => (pods.length > 1 && p?.includes("-") ? `…${p.split("-").pop()}` : p ?? "");
-  const podW = pods.length > 1 ? 70 : 170, size = Math.max(11, font.font_size - 1);
-  const label = (l) => div().w(podW).flex_none().truncate().text_color(podColor(l.pod)).child(l.container && pods.length <= 1 ? l.container : podLabel(l.pod));
-  // The picked line is kept by what it is: refreshing while following shifts the lines.
-  const same = (a, b) => Boolean(a && b) && a.ts === b.ts && a.pod === b.pod && a.line === b.line;
-  const pick = (i, cx) => { tab.sel = same(tab.sel, lines[i]) ? null : lines[i]; cx.notify(); };
-  const sel = tab.sel && lines.find((l) => same(l, tab.sel)) ? tab.sel : null;
-  const isSel = (l) => same(sel, l);
-  const older = tab.source === "backend" && tab.older && lines.length > 0 && div().id(`vigie-logs-older-${tab.id}`).px(10).py(4).text_size(11.5).text_color(t.accent).cursor_pointer()
-    .hover((s) => s.bg(t.hover)).on_click((_e, cx) => view.loadOlder(tab, cx)).child(tab.loadingOlder ? "Loading older lines…" : `Load older (before ${clock(Number(lines[0].ts) / 1e9, true)})`);
-  // One list for both: wrapped lines, or one line each with the area scrolling sideways.
-  const from = tab.follow ? Math.max(0, lines.length - 1000) : Math.max(0, lines.length - 5000);
-  const list = div().id(`vigie-logs-${tab.id}`).size_full().when(tab.wrap, (e) => e.overflow_y_scroll()).when(!tab.wrap, (e) => e.overflow_scrollbar())
-    .track_scroll(tab.wrapScroll).font_family(font.font_family).text_size(size)
-    .when(Boolean(older) && from === 0, (e) => e.child(older))
-    .children(lines.slice(from).map((l, k) => {
-      const i = from + k;
-      return h_flex().id(`vigie-logw-${tab.id}-${i}`).px(10).py(1).gap(10).items_start().cursor_pointer()
-        .bg(isSel(l) ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => pick(i, cx))
-        .when(showPod, (e) => e.child(label(l)))
-        .child(tab.wrap
-          ? div().flex_1().min_w(0).text_color(lineColor(t, l.line)).child(l.line || " ")
-          : div().flex_none().whitespace_nowrap().text_color(lineColor(t, l.line)).child(l.line || " "));
-    }));
-  const detail = sel && v_flex().id(`vigie-logsel-${tab.id}`).max_h(240).flex_none().overflow_y_scroll().border_t(1).border_color(t.border).p(10).gap(6)
-    .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
-      .child(div().flex_1().min_w(0).truncate().child([sel.pod, sel.container, sel.ts].filter(Boolean).join(" · ")))
-      .child(view.button(`vigie-logsel-copy-${tab.id}`, "Copy", (cx) => view.copy(sel.line, "the line", cx), { t }))
-      .child(view.button(`vigie-logsel-close-${tab.id}`, "✕", (cx) => { tab.sel = null; cx.notify(); }, { t })))
-    .child(v_flex().font_family(font.font_family).text_size(size).text_color(lineColor(t, sel.line)).child(copyable(`vigie-logsel-text-${tab.id}`, readable(sel.line))));
-  return v_flex().size_full().min_h(0)
-    .child(toolbar(t, [
-      div().font_semibold().child(tab.pod ?? `${tab.wkind}/${tab.name}`),
-      div().text_size(11.5).text_color(t.dim).child(tab.ns),
-      seg(`vigie-logs-src-${tab.id}`, t, c?.logs ? ["pods", "backend"] : ["pods"], tab.source, (s, cx) => { tab.source = s; tab.sel = null; view.loadLogs(tab, cx); },
-        (s) => (s === "pods" ? "Pods · now" : `${backendName(c.logs)} · history`)),
-      seg(`vigie-logs-since-${tab.id}`, t, tab.source === "backend" ? [...SINCE, "7d"] : SINCE, tab.since, (s, cx) => { tab.since = s; tab.sel = null; view.loadLogs(tab, cx); }),
-      h_flex().h(28).w(140).px(8).items_center().rounded(6).border_1().border_color(t.border).key_context("VigieGrep")
-        .child(Input.new(tab.grepInput).flex_1().h_full().text_size(12)),
-    ], [
-      view.button(`vigie-logs-wrap-${tab.id}`, tab.wrap ? "Wrap ✓" : "Wrap", (cx) => { tab.wrap = !tab.wrap; view.followEnd(tab); cx.notify(); }, { t }),
-      view.button(`vigie-logs-follow-${tab.id}`, tab.follow ? "● Following" : "Follow", (cx) => { tab.follow = !tab.follow; if (tab.follow) view.loadLogs(tab, cx); cx.notify(); }, { t, color: tab.follow ? t.ansi2 : undefined }),
-      view.button(`vigie-logs-copy-${tab.id}`, "Copy", (cx) => view.copy(lines.map((l) => (showPod ? `${l.pod} ${l.line}` : l.line)).join("\n"), `${lines.length} lines`, cx), { t }),
-      view.button(`vigie-logs-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
-    ]))
-    .child(bars(view, tab, t))
-    .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-logs-err-${tab.id}`, tab.error)))
-    .when(!tab.error && !lines.length, (e) => e.child(dimText(t, tab.loading ? "Loading…" : "No lines.")))
-    .when(lines.length > 0, (e) => e.child(div().flex_1().min_h(0).relative().child(list).child(Scrollbar.vertical(`vigie-logs-${tab.id}`).absolute().inset_0())))
-    .when(Boolean(detail), (e) => e.child(detail))
-    .child(h_flex().h(26).flex_none().px(10).gap(10).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
-      .child(`${lines.length} lines`)
-      .child(div().flex_1().min_w(0).truncate().child(tab.source === "pods"
-        ? `${pods.length} pod${pods.length === 1 ? "" : "s"} · current containers`
-        : `${backendName(c?.logs)} · ${tab.query ?? ""}`))
-      .child(tab.loadedAt ? `updated ${clock(tab.loadedAt / 1000)}` : ""));
-}
-
-const backendName = (desc) => ({ loki: "Loki", victorialogs: "VictoriaLogs" })[String(desc ?? "").split(" · ")[0]] ?? "the log backend";
 
 // ── query ────────────────────────────────────────────────────────────────
 
