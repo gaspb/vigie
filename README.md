@@ -170,7 +170,9 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
   so no Grafana URL or token; Prometheus panels are shown, Loki ones aren't yet.
 
   Connected to Grafana, they're all of Grafana's and Grafana runs every panel (Prometheus, Loki, ClickHouse,
-  Postgres…), variables included (an "All" one gets its values from its own query). `vigie grafana-connect` finds
+  Postgres…), variables included (an "All" one gets its values from its own query). Adding or discovering a cluster
+  that isn't prod connects it by itself when Grafana's admin login can be read; on prod it's **Connect Grafana**
+  (the name typed) or `vigie grafana-connect <name> --confirm <name>`. `vigie grafana-connect` finds
   Grafana in the cluster, reads its admin login where Grafana reads it (its pod's environment, often a Secret), makes a
   Viewer service account `vigie` and a token, and keeps only the token, in `tokens/<name>.grafana` next to the
   config file (mode 600). The admin password is used once and not kept. When vigie can't read it (no access to the

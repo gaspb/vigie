@@ -383,6 +383,40 @@ pub async fn make_token(
         .context("Grafana gave no token")
 }
 
+/// A token made with the admin login read from the cluster (the CLI asks for it when this fails).
+pub async fn connect_auto(client: &kube::Client, ep: &Endpoint) -> Result<String> {
+    let (user, pass) = admin_login(client, ep).await?;
+    make_token(client, ep, &user, &pass).await
+}
+
+/// After discovery: Grafana found and not connected, on a cluster that isn't prod, connected at
+/// once when its admin login can be read (prod waits for an explicit, confirmed connect).
+pub async fn auto_connect(
+    name: &str,
+    c: &config::Cluster,
+    client: &kube::Client,
+    notes: &mut Vec<String>,
+) {
+    let Some(ep) = &c.grafana else { return };
+    if token(name).is_some() {
+        return;
+    }
+    if c.prod() {
+        notes.push(format!("Grafana: found; `vigie grafana-connect {name} --confirm {name}` reads all its dashboards (it makes a read-only service account)"));
+        return;
+    }
+    let made = async {
+        let t = connect_auto(client, ep).await?;
+        check(client, ep, &t).await?;
+        save_token(name, &t)?;
+        anyhow::Ok(())
+    };
+    match made.await {
+        Ok(()) => notes.push("Grafana: connected (a read-only service account `vigie`): all its dashboards".into()),
+        Err(e) => notes.push(format!("Grafana: found, not connected ({e:#}); `vigie grafana-connect {name}` asks for its admin password")),
+    }
+}
+
 /// How many dashboards the token sees (it works when this answers).
 pub async fn check(client: &kube::Client, ep: &Endpoint, token: &str) -> Result<usize> {
     let v = call(
