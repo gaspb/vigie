@@ -2,7 +2,7 @@
 //! request, one per user, stops after an hour without requests.
 
 use crate::config::{self, Cluster};
-use crate::{alerts, argo, dashboards, discover, kube as k, obs, repo, why, workloads};
+use crate::{alerts, argo, dashboards, deploy, discover, kube as k, obs, repo, why, workloads};
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -683,6 +683,42 @@ async fn render_dashboard(
     ))
 }
 
+/// Where a commit (`rev`, HEAD by default) of the repo at `cwd` is, on every cluster but prod ones
+/// (`cluster` names one).
+async fn deploys(State(e): State<Shared>, q: Q) -> R {
+    let cwd = q
+        .get("cwd")
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| bad("cwd is needed"))?;
+    let dir = std::path::PathBuf::from(cwd);
+    let repo = repo::at(&dir);
+    let rev = q.get("rev").map_or("HEAD", String::as_str);
+    let settle = k::parse_duration(q.get("settle").map_or("2m", String::as_str))
+        .map_err(|e| bad(e.to_string()))?;
+    let commit = deploy::commit(&dir, rev, &repo)?;
+    let cfg = config::load()?;
+    let mut clusters = vec![];
+    let mut not_followed = vec![];
+    for (n, c) in &cfg.clusters {
+        match q.get("cluster") {
+            Some(w) if w != n => continue,
+            None if c.prod() => {
+                not_followed.push(n.clone());
+                continue;
+            }
+            _ => {}
+        }
+        if let Ok((c, client)) = e.cluster(n).await {
+            clusters.push((n.clone(), c, client));
+        }
+    }
+    let (follows, errors) = deploy::everywhere(&clusters, &commit, &repo, settle).await?;
+    Ok(Json(json!({
+        "commit": commit, "follows": follows, "not_followed": not_followed,
+        "errors": errors.into_iter().collect::<HashMap<_, _>>(),
+    })))
+}
+
 /// What should alert now, in every cluster that alerts; checked at most every 20 s.
 async fn current_alerts(State(e): State<Shared>, q: Q) -> R {
     let cwd = q.get("cwd").cloned().unwrap_or_default();
@@ -776,6 +812,7 @@ pub fn run() -> Result<()> {
             .route("/clusters", get(clusters).post(add_cluster))
             .route("/contexts", get(contexts))
             .route("/alerts", get(current_alerts))
+            .route("/deploys", get(deploys))
             .route(c, delete(remove_cluster))
             .route(&format!("{c}/discover"), post(rediscover))
             .route(&format!("{c}/overview"), get(overview))

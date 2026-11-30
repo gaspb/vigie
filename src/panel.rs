@@ -20,6 +20,7 @@ pub const PANEL: Mod = Mod {
         "logs.js",
         "alerts.js",
         "prefs.js",
+        "deploys.js",
         "vigie.svg"
     ),
 };
