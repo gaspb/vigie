@@ -56,6 +56,7 @@ export default class Vigie extends View {
     cx.timer.every(15000, (cx) => this.load(cx, true));
     cx.timer.every(10000, (cx) => this.refreshActive(cx));
     cx.timer.every(4000, (cx) => { const t = this.activeTab(); if (t?.kind === "logs" && t.follow && !t.loading) this.loadLogs(t, cx, true); });
+    cx.timer.every(250, (cx) => this.pumpDashboard(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -203,12 +204,11 @@ export default class Vigie extends View {
     const cur = this.activeTab(), fresh = this.newTabWanted();
     if (cur && same(cur)) return null;
     if (fresh || !cur || !BROWSE.includes(cur.kind)) return this.existing(same, cx) ? null : this.addTab(spec, cx);
-    const trail = [...(cur.trail ?? []), this.snapshot(cur)].slice(-12);
-    const id = cur.id;
-    Object.keys(cur).forEach((k) => delete cur[k]);
-    Object.assign(cur, spec, { id, trail });
+    // A new object in the same tab: answers still on their way for the old view land in the old one.
+    const next = { ...spec, id: cur.id, trail: [...(cur.trail ?? []), this.snapshot(cur)].slice(-12) };
+    this.tabs[this.tabs.indexOf(cur)] = next;
     cx.notify();
-    return cur;
+    return next;
   }
 
   snapshot(tab) {
@@ -220,9 +220,8 @@ export default class Vigie extends View {
   back(tab, index, cx) {
     const target = tab.trail?.[index];
     if (!target) return;
-    const trail = tab.trail.slice(0, index), id = tab.id;
-    Object.keys(tab).forEach((k) => delete tab[k]);
-    Object.assign(tab, target, { id, trail });
+    tab = Object.assign({}, target, { id: tab.id, trail: tab.trail.slice(0, index) });
+    this.tabs[this.tabs.findIndex((x) => x.id === tab.id)] = tab;
     if (tab.kind === "app") this.loadApp(tab, cx, true);
     else if (tab.kind === "workload") this.loadWorkload(tab, cx);
     else if (tab.kind === "logs") this.loadLogs(tab, cx, true);
@@ -463,7 +462,10 @@ export default class Vigie extends View {
   loadLogs(tab, cx, quiet = false) {
     tab.loading = true;
     const grep = tab.grepInput?.value() ?? "";
-    const q = `since=${tab.since}&tail=1000&grep=${enc(grep)}${tab.source === "backend" ? "&source=backend" : ""}${tab.pod && tab.wkind !== "Pod" ? `&pod=${enc(tab.pod)}` : ""}`;
+    if (tab.source !== "backend" && tab.since === "7d") tab.since = "24h";
+    // A filter searches further back: the pods' logs are read in full for it.
+    const tail = grep ? 10000 : 1000;
+    const q = `since=${tab.since}&tail=${tail}&grep=${enc(grep)}${tab.source === "backend" ? "&source=backend" : ""}${tab.pod && tab.wkind !== "Pod" ? `&pod=${enc(tab.pod)}` : ""}`;
     const path = tab.wkind === "Pod"
       ? `/clusters/${enc(tab.cluster)}/pods/${enc(tab.ns)}/${enc(tab.name)}/logs?${q}`
       : `/clusters/${enc(tab.cluster)}/workloads/${tab.wkind}/${enc(tab.ns)}/${enc(tab.name)}/logs?${q}`;
@@ -471,10 +473,29 @@ export default class Vigie extends View {
       try {
         const out = await call("GET", path);
         const atEnd = !tab.lines || (tab.follow && !tab.sel);
-        tab.lines = out.lines; tab.query = out.query ?? null; tab.error = null; tab.loadedAt = Date.now();
+        tab.lines = out.lines; tab.query = out.query ?? null; tab.older = Boolean(out.older); tab.error = null; tab.loadedAt = Date.now();
         if (atEnd && tab.lines.length) this.followEnd(tab);
       } catch (e) { if (!quiet || !tab.lines) tab.error = String(e.message ?? e); }
       finally { tab.loading = false; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  /** History before the oldest line shown (the log backend): prepended; following stops so it stays. */
+  loadOlder(tab, cx) {
+    if (tab.loadingOlder || !tab.lines?.length) return;
+    tab.loadingOlder = true;
+    tab.follow = false;
+    const grep = tab.grepInput?.value() ?? "";
+    const before = tab.lines[0].ts;
+    cx.spawn(async (cx) => {
+      try {
+        const out = await call("GET", `/clusters/${enc(tab.cluster)}/workloads/${tab.wkind}/${enc(tab.ns)}/${enc(tab.name)}/logs?source=backend&since=${tab.since}&tail=1000&grep=${enc(grep)}&before=${enc(before)}`);
+        tab.lines = [...out.lines, ...tab.lines];
+        tab.older = Boolean(out.older) && out.lines.length > 0;
+        tab.wrapScroll.scroll_to_item(out.lines.length);
+      } catch (e) { this.flash(String(e.message ?? e), cx); }
+      finally { tab.loadingOlder = false; cx.notify(); }
     });
     cx.notify();
   }
@@ -483,8 +504,7 @@ export default class Vigie extends View {
   followEnd(tab) {
     const n = tab.lines?.length ?? 0;
     if (!n) return;
-    if (tab.wrap) tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
-    else tab.scroll.scroll_to_bottom();
+    tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
   }
 
   openQuery(cluster, lang, cx, query) {
@@ -546,17 +566,44 @@ export default class Vigie extends View {
     this.loadDashboard(tab, cx);
   }
 
+  /** The dashboard's layout; its panels then load as they come into view (pumpDashboard). */
   loadDashboard(tab, cx) {
-    tab.loading = true;
+    tab.data = {};
+    tab.inflight = new Set();
+    tab.gen = (tab.gen ?? 0) + 1;
+    tab.scroll ??= VirtualListScrollHandle.new();
+    if (tab.layout) { cx.notify(); return; }
     cx.spawn(async (cx) => {
       try {
-        tab.data = await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, range: tab.range, ...(tab.ctx ?? {}) });
+        tab.layout = (await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, layout: true })).panels;
         tab.error = null;
       } catch (e) { tab.error = String(e.message ?? e); }
-      finally { tab.loading = false; cx.notify(); }
+      cx.notify();
     });
     cx.notify();
   }
+
+  /** Fetches the panels on screen that aren't loaded, four at a time. */
+  pumpDashboard(cx) {
+    const tab = this.activeTab();
+    if (tab?.kind !== "dashboard" || !tab.layout || !tab.wanted) return;
+    const gen = tab.gen;
+    const missing = tab.wanted.filter((i) => !(i in tab.data) && !tab.inflight.has(i)).slice(0, Math.max(0, 4 - tab.inflight.size));
+    if (!missing.length) return;
+    for (const i of missing) tab.inflight.add(i);
+    cx.spawn(async (cx) => {
+      try {
+        const out = await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, range: tab.range, panels: missing, ...(tab.ctx ?? {}) });
+        if (tab.gen === gen) for (const p of out.panels) tab.data[p.index] = p;
+      } catch (e) {
+        if (tab.gen === gen) for (const i of missing) tab.data[i] = { index: i, error: String(e.message ?? e), series: [] };
+      } finally {
+        for (const i of missing) tab.inflight.delete(i);
+        cx.notify();
+      }
+    });
+  }
+
 
   /** What an alert points at: an app, a workload, or the cluster for a Prometheus alert. */
   openTarget(x, cx) {
