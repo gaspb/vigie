@@ -2,6 +2,7 @@ mod alerts;
 mod argo;
 mod config;
 mod dashboards;
+mod deploy;
 mod discover;
 mod forward;
 mod grafana;
@@ -208,6 +209,22 @@ enum Cmd {
     },
     /// Forget the cluster's Grafana token (dashboards come from the cluster's ConfigMaps again).
     GrafanaForget { name: Option<String> },
+    /// Follow a commit to the cluster: pushed, built (CI, through gh), deployed by Argo CD, rolled out,
+    /// settled. Exits 0 once it runs and stayed healthy, 1 when it failed, 2 at the timeout.
+    Watch {
+        /// The commit (default: HEAD of the repo you're in).
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// How long its pods must stay healthy after the rollout.
+        #[arg(long, default_value = "2m")]
+        settle: String,
+        /// Give up after this long.
+        #[arg(long, default_value = "30m")]
+        timeout: String,
+        /// Where it is now, then exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// The engine behind the herdr panel.
     Serve {
         /// Start it in the background if it isn't running; print {url, token}.
@@ -1062,6 +1079,12 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             print!("{}", report.text());
             Ok(())
         }
+        Cmd::Watch {
+            rev,
+            settle,
+            timeout,
+            once,
+        } => watch(cluster, json_out, &rev, &settle, &timeout, once).await,
         Cmd::Alerts => {
             let cfg = config::load()?;
             let here = repo::at(&std::env::current_dir()?);
@@ -1338,6 +1361,129 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
         Cmd::Contexts | Cmd::Serve { .. } | Cmd::Setup { .. } | Cmd::Path | Cmd::Update => {
             unreachable!()
         }
+    }
+}
+
+async fn watch(
+    cluster: Option<&str>,
+    json_out: bool,
+    rev: &str,
+    settle: &str,
+    timeout: &str,
+    once: bool,
+) -> Result<()> {
+    use deploy::State;
+    let (settle, timeout) = (
+        kube::parse_duration(settle)?,
+        kube::parse_duration(timeout)?,
+    );
+    let dir = std::env::current_dir()?;
+    let here = repo::at(&dir);
+    let c = deploy::commit(&dir, rev, &here)?;
+    let cfg = config::load()?;
+    let mut clusters = vec![];
+    let mut skipped = vec![];
+    for (name, k) in &cfg.clusters {
+        if cluster.is_some_and(|w| w != name) || (cluster.is_none() && k.prod()) {
+            if k.prod() && cluster.is_none() {
+                skipped.push(name.clone());
+            }
+            continue;
+        }
+        clusters.push((name.clone(), k.clone(), kube::client(k).await?));
+    }
+    if clusters.is_empty() {
+        bail!("no cluster to follow it on (prod ones only with -c)");
+    }
+    if !json_out {
+        println!("{} {}", c.short, c.subject);
+        if !skipped.is_empty() {
+            println!(
+                "  (not on {}: prod, -c to follow it there)",
+                skipped.join(", ")
+            );
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut seen: std::collections::HashMap<String, (State, String)> = Default::default();
+    loop {
+        let c = deploy::commit(&dir, &c.sha, &here)?;
+        let (all, errors) = deploy::everywhere(&clusters, &c, &here, settle).await?;
+        if all.is_empty() {
+            let why: Vec<String> = errors.iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            bail!(
+                "no Argo CD app deploys {} on {}{}",
+                here.name,
+                clusters
+                    .iter()
+                    .map(|c| c.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", why.join("; "))
+                }
+            );
+        }
+        let finished = all.iter().all(|f| f.state.finished());
+        let timed_out = started.elapsed().as_secs() as i64 >= timeout;
+        let width = all
+            .iter()
+            .map(|f| f.cluster.len() + f.app.len() + 1)
+            .max()
+            .unwrap_or(0);
+        if !json_out {
+            for f in &all {
+                for s in f.steps.iter().filter(|s| s.state != State::Skipped) {
+                    let key = format!("{}/{}/{}", f.cluster, f.app, s.name);
+                    let now = (s.state, s.detail.clone());
+                    let changed = seen
+                        .get(&key)
+                        .is_none_or(|(st, d)| *st != s.state || (once && *d != s.detail));
+                    if changed && (s.state != State::Waiting || once || !s.detail.is_empty()) {
+                        println!(
+                            "  {} {:<width$} {:<10} {}",
+                            s.state.mark(),
+                            format!("{}/{}", f.cluster, f.app),
+                            s.name,
+                            s.detail
+                        );
+                    }
+                    seen.insert(key, now);
+                }
+            }
+        }
+        if once || finished || timed_out {
+            if json_out {
+                return print_json(
+                    &json!({ "commit": c, "follows": all, "not_followed": skipped }),
+                );
+            }
+            for f in &all {
+                let verdict = match f.state {
+                    State::Done => format!("live on {}/{}", f.cluster, f.app),
+                    State::Failed => format!("failed on {}/{}", f.cluster, f.app),
+                    State::Unknown => format!("can't tell on {}/{}", f.cluster, f.app),
+                    _ => format!("not there yet on {}/{}", f.cluster, f.app),
+                };
+                println!("{} {} {verdict}", f.state.mark(), c.short);
+                for e in &f.evidence {
+                    println!("    {e}");
+                }
+            }
+            if once {
+                return Ok(());
+            }
+            if all.iter().any(|f| f.state == State::Failed) {
+                std::process::exit(1);
+            }
+            if !finished {
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
 

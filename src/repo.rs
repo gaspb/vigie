@@ -56,6 +56,18 @@ pub fn at(dir: &Path) -> Repo {
     Repo { remote, name }
 }
 
+/// `ghcr.io/acme/api:1.2`, `acme/api-worker@sha256:…` for the repo `api`.
+pub fn image_named(repo: &Repo, image: &str) -> bool {
+    let path = image.split('@').next().unwrap_or(image);
+    let path = path
+        .rsplit_once(':')
+        .filter(|(_, tag)| !tag.contains('/'))
+        .map_or(path, |(p, _)| p);
+    path.rsplit('/')
+        .next()
+        .is_some_and(|last| last == repo.name || last.starts_with(&format!("{}-", repo.name)))
+}
+
 /// Why an app belongs to this repo: its source is the repo, one of its images is named after it,
 /// or it is.
 pub fn matches(
@@ -72,17 +84,7 @@ pub fn matches(
     if repo.name.len() < 3 {
         return None;
     }
-    let image_named = images.iter().any(|i| {
-        let path = i.split(['@']).next().unwrap_or(i);
-        let path = path
-            .rsplit_once(':')
-            .filter(|(_, tag)| !tag.contains('/'))
-            .map_or(path, |(p, _)| p);
-        path.rsplit('/')
-            .next()
-            .is_some_and(|last| last == repo.name || last.starts_with(&format!("{}-", repo.name)))
-    });
-    if image_named {
+    if images.iter().any(|i| image_named(repo, i)) {
         return Some("image");
     }
     let app = app_name.to_lowercase();

@@ -2,19 +2,20 @@
 // workloads on the left; what needs a look, apps, workloads, logs and metrics on the right.
 // Open it as a tab: tab.new {mod: "vigie", name: "Clusters"}.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
+import { v_flex, h_flex, InputState, TextareaState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
 import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
-import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
+import { openAsk, closeAsk, sendAsk, nextTarget, shortKind, draft, clearDraft } from "./ask.js";
 import { logsBody, visibleEntries } from "./logs.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { prefs, toggleIn, setSection, toggleView, forget } from "./prefs.js";
+import { loadDeploys, deployBody, shortState, worst, stateColor } from "./deploys.js";
 import { overviewBody, appBody, workloadBody, queryBody, objectBody, alertBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
 // Views that open in place of the one shown (a breadcrumb leads back); the others get a tab.
-const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard", "alert"];
+const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard", "alert", "deploy"];
 const SEP = "\u0001";
 const enc = encodeURIComponent;
 
@@ -33,7 +34,8 @@ export default class Vigie extends View {
     this.treeSel = null; this.ctx = null; this.origin = null; this.filter = "";
     this.filterInput = InputState.new({ placeholder: "Filter apps, namespaces, workloads…" });
     this.filterInput.on("change", (_e, cx) => { this.filter = this.filterInput.value().toLowerCase(); this.loadFiltered(cx); cx.notify(); });
-    this.askInput = InputState.new({ placeholder: "Your question (what vigie found goes along)" });
+    this.askInput = TextareaState.new({ placeholder: "Your question (what's below goes along)", rows: 2 });
+    this.askInput.set_auto_grow(2, 8);
     this.askInput.on("submit", (_e, cx) => { const t = this.activeTab(); if (t?.ask) sendAsk(this, t, cx); });
     this.confirmInput = InputState.new({ placeholder: "Type the cluster's name" });
     this.confirmInput.on("submit", (_e, cx) => { const t = this.activeTab(); if (t?.confirming) this.runConfirmed(t, this.confirmInput.value().trim(), cx); });
@@ -55,6 +57,8 @@ export default class Vigie extends View {
     cx.spawn(async (cx) => { try { this.statusInLayout = await statusInLayout(); } catch {} cx.notify(); });
     this.load(cx);
     cx.timer.every(15000, (cx) => this.load(cx, true));
+    cx.timer.after(2000, (cx) => loadDeploys(this, cx));
+    cx.timer.every(15000, (cx) => loadDeploys(this, cx));
     cx.timer.every(10000, (cx) => this.refreshActive(cx));
     cx.timer.every(4000, (cx) => { const t = this.activeTab(); if (t?.kind === "logs" && t.follow && !t.loading) this.loadLogs(t, cx, true); });
     cx.timer.every(250, (cx) => this.pumpDashboard(cx));
@@ -242,7 +246,7 @@ export default class Vigie extends View {
     const pick = (keys) => Object.fromEntries(keys.filter((k) => tab[k] !== undefined && tab[k] !== null).map((k) => [k, tab[k]]));
     const base = { kind: tab.kind, cluster: tab.cluster, title: tab.title };
     switch (tab.kind) {
-      case "overview": case "dashboards": return base;
+      case "overview": case "dashboards": case "deploy": return base;
       case "app": return { ...base, ...pick(["ns", "name"]) };
       case "workload": return { ...base, ...pick(["wkind", "ns", "name", "range"]) };
       case "logs": return { ...base, ...pick(["wkind", "ns", "name", "pod", "source", "since"]), grep: tab.grepInput?.value() || undefined };
@@ -288,6 +292,7 @@ export default class Vigie extends View {
       case "dashboard": this.openDashboard(c, { id: spec.dash, title: spec.title }, spec.ctx ?? null, cx); break;
       case "query": this.openQuery(c, spec.lang, cx, spec.query); break;
       case "alert": this.openAlert({ cluster: c, ns: spec.ns, alertname: spec.alertname }, cx); break;
+      case "deploy": this.openDeploy(c, cx); break;
       case "logs": {
         this.openLogs(c, spec.wkind, spec.ns, spec.name, spec.pod ?? null, cx);
         const tab = this.activeTab();
@@ -355,6 +360,7 @@ export default class Vigie extends View {
     if (!t) return;
     if (t.kind === "app" && !t.loading) this.loadApp(t, cx, true);
     if (t.kind === "workload" && !t.loading) this.loadWorkload(t, cx);
+    if (t.kind === "deploy") loadDeploys(this, cx, true);
   }
 
   openOverview(name, cx) {
@@ -624,6 +630,7 @@ export default class Vigie extends View {
     if (x.kind === "app") this.openApp(x.cluster, x.ns, x.name, cx);
     else if (x.kind === "workload") this.openWorkload(x.cluster, x.wkind, x.ns, x.name, cx);
     else if (x.kind === "alert" && x.alertname) this.openAlert(x, cx);
+    else if (x.kind === "deploy") this.openDeploy(x.cluster, cx);
     else this.openOverview(x.cluster, cx);
   }
 
@@ -633,6 +640,12 @@ export default class Vigie extends View {
     this.show({ kind: "alert", cluster: x.cluster, ns, alertname: x.alertname, severity: x.severity, instances: x.instances ?? null, title: x.alertname },
       (t) => t.kind === "alert" && t.cluster === x.cluster && t.ns === ns && t.alertname === x.alertname, cx);
     if (!this.alerts) checkAlerts(this, cx);
+  }
+
+  /** Where the repo's last commit is, this cluster's apps first. */
+  openDeploy(cluster, cx) {
+    this.show({ kind: "deploy", cluster, title: `deploy · ${this.deploys?.commit?.short ?? "HEAD"}` }, (t) => t.kind === "deploy" && t.cluster === cluster, cx);
+    loadDeploys(this, cx, true);
   }
 
   /** The alert as the last check saw it, or null once it stopped firing. */
@@ -646,7 +659,7 @@ export default class Vigie extends View {
     const ns = l.namespace ?? l.exported_namespace;
     if (!ns) return null;
     const kinds = { deployment: "Deployment", statefulset: "StatefulSet", daemonset: "DaemonSet", cronjob: "CronJob" };
-    const workload = (kind, name) => ({ name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
+    const workload = (kind, name) => ({ kind, ns, name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
     for (const [k, kind] of Object.entries(kinds)) if (l[k]) return workload(kind, l[k]);
     const rk = l.resource_kind, rn = l.resource_name;
     if (rk === "ReplicaSet" && rn) return workload("Deployment", rn.replace(/-[a-z0-9]+$/, ""));
@@ -654,7 +667,7 @@ export default class Vigie extends View {
     const pod = rk === "Pod" ? rn : l.pod;
     if (!pod) return null;
     const owner = l.owner_kind && l.owner_name ? `${l.owner_kind}/${l.owner_name}` : null;
-    return { name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
+    return { kind: "Pod", ns, name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
   }
 
   openAlerts(cx) {
@@ -795,6 +808,16 @@ export default class Vigie extends View {
       .child(label);
   }
 
+  /** What's attached for an agent, waiting while you look elsewhere. */
+  attachedBar(tab, t) {
+    const items = draft().items;
+    return h_flex().h(36).flex_none().px(12).gap(8).items_center().border_t(1).border_color(t.border).bg(t.raised).text_size(12)
+      .child(div().text_color(t.accent).child(`📎 ${items.length} attached`))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(items.map((x) => x.title).join(" · ")))
+      .child(this.button("vigie-attached-ask", tab?.cluster ? "Ask, with this view" : "Ask", (cx) => { if (tab) openAsk(this, tab, cx); }, { t, primary: true, disabled: !tab }))
+      .child(this.button("vigie-attached-clear", "Clear", (cx) => clearDraft(cx), { t }));
+  }
+
   // ── tree ──────────────────────────────────────────────────────────────
 
   /**
@@ -846,6 +869,8 @@ export default class Vigie extends View {
       if (ours.length) {
         out.push({ key: `h${SEP}${c.name}${SEP}ours`, depth: 1, type: "section", text: this.repo ? `${this.repo.name} · this repo` : "This repo" });
         out.push(...ours.map(appRow));
+        const mine = (this.deploys?.follows ?? []).filter((x) => x.cluster === c.name);
+        if (mine.length && !f) out.push({ key: `d${SEP}${c.name}`, depth: 1, type: "deploy", f: worst(mine) });
       }
 
       // A section: everything when open; when closed, what needs a look and how many more.
@@ -898,9 +923,10 @@ export default class Vigie extends View {
     }
     if (type === "x") { const p = prefs(name); setSection(name, `${a}:hidden`, !p.sections[`${a}:hidden`]); cx.notify(); return; }
     if (type === "e") { this.copy(this.state(name).error ?? "", "the error", cx); return; }
-    if (["c", "o", "a", "n", "w", "h", "m", "x", "v"].includes(type)) { this.treeSel = key; this.treeHandle.focus(); }
+    if (["c", "o", "a", "n", "w", "h", "m", "x", "v", "d"].includes(type)) { this.treeSel = key; this.treeHandle.focus(); }
     if (type === "c") this.toggleCluster(name, cx);
     else if (type === "o") this.openOverview(name, cx);
+    else if (type === "d") this.openDeploy(name, cx);
     else if (type === "a") this.openApp(name, a, b, cx);
     else if (type === "n") {
       const s = this.state(name);
@@ -972,6 +998,14 @@ export default class Vigie extends View {
         .when(Boolean(r.toggle), (e) => e.cursor_pointer().hover((s) => s.text_color(t.foreground)).child(div().w(10).text_size(9).child(r.open ? "▾" : "▸")))
         .child(r.text);
     }
+    if (r.type === "deploy") {
+      const cur = this.activeTab(), open = cur?.kind === "deploy" && cur.cluster === r.key.split(SEP)[1];
+      return sel(base).when(open && this.treeSel !== r.key, (e) => e.bg(t.selected)).child(div().w(10).flex_none())
+        .child(div().w(12).flex_none().text_color(t.accent).child("⇡"))
+        .child(div().font_family(this.font().font_family).text_size(11.5).text_color(t.muted).child(this.deploys.commit.short))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.deploys.commit.subject))
+        .child(div().text_size(10.5).text_color(stateColor(t, r.f.state)).child(shortState(r.f)));
+    }
     if (r.type === "view") {
       const glyph = { logs: "≡", dashboard: "▦", query: "∿", app: "◆", workload: "▣", overview: "◉", object: "{}", dashboards: "▦" }[r.v.spec.kind] ?? "·";
       return sel(base).child(div().w(10).flex_none())
@@ -1018,7 +1052,7 @@ export default class Vigie extends View {
   treeKey(e, cx) {
     if (menuKey(this, e, cx)) return;
     const k = e.keystroke, rows = this.treeRows();
-    const pickable = rows.filter((r) => ["cluster", "overview", "app", "ns", "workload", "more", "view"].includes(r.type) || (r.type === "section" && r.toggle));
+    const pickable = rows.filter((r) => ["cluster", "overview", "app", "ns", "workload", "more", "view", "deploy"].includes(r.type) || (r.type === "section" && r.toggle));
     if (!pickable.length) return;
     const i = pickable.findIndex((r) => r.key === this.treeSel), cur = pickable[i];
     const go = (j) => { const r = pickable[Math.max(0, Math.min(pickable.length - 1, j))]; this.treeSel = r.key; this.treeScroll.scroll_to_item(rows.indexOf(r)); };
@@ -1156,11 +1190,13 @@ export default class Vigie extends View {
             .when(tab?.kind === "query", (e) => e.child(queryBody(this, tab, t)))
             .when(tab?.kind === "object", (e) => e.child(objectBody(this, tab, t)))
             .when(tab?.kind === "alert", (e) => e.child(alertBody(this, tab, t)))
+            .when(tab?.kind === "deploy", (e) => e.child(deployBody(this, tab, t)))
             .when(tab?.kind === "add", (e) => e.child(addBody(this, tab, t)))
             .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
             .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))
             .when(tab?.kind === "alerts", (e) => e.child(alertsBody(this, tab, t)))
-            .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t)))))))
+            .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t))))
+          .when(Boolean(draft()?.items?.length) && !tab?.ask, (e) => e.child(this.attachedBar(tab, t))))))
       .when(Boolean(this.ctx), (e) => e.child(menuLayer(this, t, settings().zoom ?? 1)))
       .when(Boolean(this.toast), (e) => e.child(div().absolute().bottom(14).right(14).px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).child(this.toast)));
   }

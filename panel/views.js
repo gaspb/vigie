@@ -423,9 +423,11 @@ export function alertBody(view, tab, t) {
         .child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(JSON.stringify(x, null, 2), "the alert", cx), { t })));
   };
   return v_flex().size_full().min_h(0)
+    .child(bars(view, tab, t))
     .child(toolbar(t, [div().font_semibold().child(tab.alertname), chip(t, tab.severity ?? "warning", sevColor),
       div().text_size(11.5).text_color(t.dim).child(tab.ns ? `in ${tab.ns}` : "")],
-      [resolved ? chip(t, "resolved", t.ansi2) : div().text_size(11.5).text_color(t.dim).child(`${list.length} firing`)]))
+      [resolved ? chip(t, "resolved", t.ansi2) : div().text_size(11.5).text_color(t.dim).child(`${list.length} firing`),
+        view.button(`vigie-alert-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true })]))
     .child(v_flex().id(`vigie-alert-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().pb(14)
       .children(list.length ? list.map(instance) : [dimText(t, view.alerts ? "No details for this alert." : "Checking…")]));
 }

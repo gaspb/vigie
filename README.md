@@ -21,6 +21,10 @@ for your coding agents. Nothing to configure: add a cluster from your kubeconfig
   watches while the panel is closed. A Prometheus alert opens on what fires: since when, its summary and labels, its
   runbook, and the workload or pod its labels name.
 - **Your repo's apps.** The Argo CD apps that deploy the repo you're in (by git remote, image or name) come first.
+- **Your commit, followed to the cluster.** After a push, `vigie watch` (or the line under your repo's apps in the
+  panel) follows it: CI checks (through `gh`), deployed by Argo CD (its git revision, or an image tagged with the
+  commit), rolled out, then healthy for a while. A toast says when it's live or why it failed, and an agent that
+  pushed gets the answer as its exit code.
 - **Built for agents.** Every command takes `--json`; `vigie --skill` tells an agent how to use it. Changes (sync,
   restart) on a prod cluster need its name, and the guide tells agents never to add it on their own.
 - **Light.** One binary, a small engine for the panel that stops when it's idle.
@@ -56,6 +60,7 @@ vigie workloads [-n ns]      Deployments, StatefulSets, DaemonSets, CronJobs
 vigie pods [-n ns] [-l sel]  pods, problems first
 vigie logs <app | deploy/api -n ns | pod -n ns> [--since 15m] [--grep x] [--previous] [--history]
 vigie events [-n ns] [--name x] [-w]
+vigie watch [<rev>] [--settle 2m] [--once]   follow a commit (HEAD) until it's live: exit 0, failed: 1
 vigie alerts                           what alerts right now
 vigie dashboards [--workloads]          the cluster's Grafana dashboards
 vigie grafana-connect [<name>] [--url u] [--token-stdin] [--confirm name]   all of Grafana's, run by Grafana
@@ -176,8 +181,11 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
   ![](docs/dashboard.png)
 
 - **Metrics / Logs queries**: PromQL or LogQL, charted.
-- **Ask agent**: your question, with what vigie found (and the crashed containers' last lines, on local/dev/test
-  clusters only), starts an agent in its own tab, or goes to one running in the space.
+- **Ask agent**: your question, and what goes along in parts you see and switch on or off: what vigie found, the
+  crashed containers' last lines (on by default on local/dev/test clusters only), the alert or the commit's steps, a
+  screenshot of the panel. It starts an agent in the herdr space of the repo behind it (the one its image is named
+  after, then its Argo CD source), or here, or goes to an agent already running there. **Attach and keep looking**
+  puts a view's part aside (kept across reloads and tabs): attach a workload, its logs, an alert, then ask once.
 - **Alerts** (● in the header): what alerts now. **Show in the status bar** puts vigie beside herdr's status bar
   (in a copy of a shipped layout: herdr's are read-only), where it keeps watching with the panel closed.
 - **No cluster yet**: the panel lists your kubeconfig's contexts; one click adds one, and discovery runs in the
@@ -194,6 +202,7 @@ The token is in `~/.local/state/vigie/serve.json`, readable only by you.
 | --- | --- |
 | `GET /clusters?cwd=` · `POST /clusters` `{name, context?, stage?}` (discovers in the background: `discovering` on the cluster until done) · `DELETE /clusters/:c` · `POST /clusters/:c/discover` | |
 | `GET /contexts` | the kubeconfig's contexts, and which are added |
+| `GET /deploys?cwd=&rev=&settle=&cluster=` | where a commit of the repo at `cwd` is, in each app that deploys it (prod clusters only when named) |
 | `GET /alerts?cwd=` | what alerts now in every cluster (`[alerts]`), each with a stable key; checked at most every 20 s |
 | `GET /clusters/:c/overview?cwd=` | nodes, problem pods and workloads, warnings, apps (this repo's marked) |
 | `GET /clusters/:c/apps?cwd=` · `GET /clusters/:c/apps/:ns/:app` · `POST …/refresh` `{hard}` · `POST …/sync` `{confirm, prune}` | Argo CD |
