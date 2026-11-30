@@ -20,9 +20,12 @@ export function stageColor(t, stage) {
   return t.ansi4;
 }
 
+/** Selectable text; herdr's text view keeps to one line, so each line gets its own. */
 export function copyable(id, text) {
-  const html = String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
-  return TextView.html(id, html).selectable(true);
+  const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const lines = String(text ?? "").split("\n");
+  if (lines.length === 1) return TextView.html(id, esc(lines[0])).selectable(true);
+  return v_flex().children(lines.map((l, i) => TextView.html(`${id}-${i}`, esc(l) || "&nbsp;").selectable(true)));
 }
 
 const chip = (t, text, color) => div().px(6).py(1).rounded(5).text_size(11).text_color(color).bg(tint(color, "1f")).child(text);
@@ -105,7 +108,8 @@ function whyBox(view, tab, t, font) {
     .children((r.logs ?? []).map((e, i) => v_flex().mt(6).gap(2)
       .child(div().text_size(11).text_color(t.muted).child(`${e.pod}/${e.container}${e.previous ? " · before its last restart" : ""}`))
       .child(v_flex().p(8).rounded(6).bg(t.background).font_family(font.font_family).text_size(11.5)
-        .child(copyable(`vigie-why-${tab.id}-log-${i}`, e.lines.join("\n"))))));
+        .children(e.lines.map((l, k) => div().id(`vigie-why-${tab.id}-log-${i}-${k}`).cursor_pointer().hover((s) => s.text_color(t.accent))
+          .on_click((_e, cx) => view.copy(l, "the line", cx)).child(l || " "))))));
 }
 
 // ── overview ─────────────────────────────────────────────────────────────
@@ -133,13 +137,13 @@ export function overviewBody(view, tab, t) {
     ...(o.problem_workloads ?? []).map((w, i) => line(`vigie-ov-w-${tab.id}-${i}`, t, [
       div().w(8).flex_none().text_color(t.ansi1).child("✗"),
       div().w(180).flex_none().truncate().font_semibold().child(w.name),
-      div().w(90).flex_none().text_size(11).text_color(t.dim).child(`${w.kind} · ${w.namespace}`),
+      div().w(170).flex_none().truncate().text_size(11).text_color(t.dim).child(`${w.kind} · ${w.namespace}`),
       div().flex_1().min_w(0).truncate().text_color(t.ansi1).child(w.problems.join(" · ")),
     ], (cx) => view.openWorkload(tab.cluster, w.kind, w.namespace, w.name, cx))),
     ...(o.problem_pods ?? []).slice(0, 30).map((p, i) => line(`vigie-ov-p-${tab.id}-${i}`, t, [
       div().w(8).flex_none().text_color(t.ansi3).child("●"),
       div().w(180).flex_none().truncate().child(p.name),
-      div().w(90).flex_none().text_size(11).text_color(t.dim).truncate().child(p.namespace),
+      div().w(170).flex_none().text_size(11).text_color(t.dim).truncate().child(p.namespace),
       div().flex_1().min_w(0).truncate().text_color(t.muted).child(p.problem),
     ], (cx) => view.openPod(tab.cluster, p, cx)).tooltip(p.problem)),
   ];
@@ -177,6 +181,14 @@ export function overviewBody(view, tab, t) {
 
 const WORKLOAD_KINDS = ["Deployment", "StatefulSet", "DaemonSet", "CronJob"];
 
+/** Every workload's metrics came back empty (none of its pods ever ran): no charts to show. */
+function noUsage(tab, workloads) {
+  return workloads.every((r) => {
+    const m = tab.metrics?.[`${r.kind}/${r.namespace}/${r.name}`];
+    return m && !m.error && Array.isArray(m.cpu) && !m.cpu.length && Array.isArray(m.memory) && !m.memory.length;
+  });
+}
+
 export function appBody(view, tab, t) {
   const d = tab.detail, font = view.font();
   if (!d) return tab.error ? errorBox(view, t, `vigie-app-err-${tab.id}`, tab.error) : dimText(t, "Loading…");
@@ -206,7 +218,7 @@ export function appBody(view, tab, t) {
         .child(div().text_color(healthColor(t, op.phase === "Succeeded" ? "Healthy" : op.phase === "Running" ? "Progressing" : "Degraded")).child(`last sync ${String(op.phase ?? "").toLowerCase()}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(op.message ?? ""))))
       .child(whyBox(view, tab, t, font) ?? div())
-      .when(Boolean(c?.metrics) && workloads.length > 0, (e) => e.child(section(t, "Usage · last hour", [
+      .when(Boolean(c?.metrics) && workloads.length > 0 && !noUsage(tab, workloads), (e) => e.child(section(t, "Usage · last hour", [
         h_flex().px(12).gap(10).children(workloads.map((r, i) => {
           const m = tab.metrics?.[`${r.kind}/${r.namespace}/${r.name}`];
           return v_flex().flex_1().min_w(0).gap(6)
@@ -300,11 +312,13 @@ export function logsBody(view, tab, t) {
   const palette = [t.ansi4, t.ansi5, t.ansi6, t.ansi2, t.ansi3];
   const podColor = (p) => palette[Math.max(0, pods.indexOf(p)) % palette.length];
   const showPod = pods.length > 1 || lines.some((l) => l.container && l.container !== lines[0]?.container);
+  // Pods of one workload differ by their last part: `api-58d5c57859-bzrc5` shows as `…bzrc5`.
+  const podLabel = (p) => (pods.length > 1 && p?.includes("-") ? `…${p.split("-").pop()}` : p ?? "");
   const list = v_virtual_list(`vigie-logs-${tab.id}`, lines.length, LOG_ROW, (i) => String(i), (range) => lines.slice(range.start, range.end).map((l, k) => {
     const i = range.start + k;
     return h_flex().id(`vigie-log-${tab.id}-${i}`).h(LOG_ROW).px(10).gap(10).items_center().font_family(font.font_family).text_size(Math.max(11, font.font_size - 1))
       .hover((s) => s.bg(t.hover))
-      .when(showPod, (e) => e.child(div().w(170).flex_none().truncate().text_color(podColor(l.pod)).child(l.container && pods.length <= 1 ? l.container : l.pod ?? "")))
+      .when(showPod, (e) => e.child(div().w(pods.length > 1 ? 70 : 170).flex_none().truncate().text_color(podColor(l.pod)).child(l.container && pods.length <= 1 ? l.container : podLabel(l.pod))))
       .child(div().flex_1().min_w(0).truncate().text_color(lineColor(t, l.line)).child(l.line));
   })).size_full().track_scroll(tab.scroll).on_item_click((key, cx) => view.copy(lines[Number(key)]?.line ?? "", "the line", cx));
   return v_flex().size_full().min_h(0)
@@ -314,13 +328,12 @@ export function logsBody(view, tab, t) {
       seg(`vigie-logs-src-${tab.id}`, t, c?.logs ? ["pods", "backend"] : ["pods"], tab.source, (s, cx) => { tab.source = s; view.loadLogs(tab, cx); },
         (s) => (s === "pods" ? "Live" : `History · ${c.logs.split(" · ")[0]}`)),
       seg(`vigie-logs-since-${tab.id}`, t, SINCE, tab.since, (s, cx) => { tab.since = s; view.loadLogs(tab, cx); }),
-      h_flex().h(28).w(180).px(8).items_center().rounded(6).border_1().border_color(t.border).key_context("VigieGrep")
+      h_flex().h(28).w(140).px(8).items_center().rounded(6).border_1().border_color(t.border).key_context("VigieGrep")
         .child(Input.new(tab.grepInput).flex_1().h_full().text_size(12)),
     ], [
       view.button(`vigie-logs-follow-${tab.id}`, tab.follow ? "● Following" : "Follow", (cx) => { tab.follow = !tab.follow; if (tab.follow) view.loadLogs(tab, cx); cx.notify(); }, { t, color: tab.follow ? t.ansi2 : undefined }),
       view.button(`vigie-logs-copy-${tab.id}`, "Copy", (cx) => view.copy(lines.map((l) => (showPod ? `${l.pod} ${l.line}` : l.line)).join("\n"), `${lines.length} lines`, cx), { t }),
       view.button(`vigie-logs-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
-      view.button(`vigie-logs-reload-${tab.id}`, "↻", (cx) => view.loadLogs(tab, cx), { t }),
     ]))
     .child(bars(view, tab, t))
     .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-logs-err-${tab.id}`, tab.error)))

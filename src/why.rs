@@ -38,6 +38,20 @@ impl Report {
         }
     }
 
+    /// Whether a finding already says this: an event repeating a pod's state (`Error:
+    /// ImagePullBackOff`), or its image, adds nothing.
+    fn says(&self, message: &str) -> bool {
+        let core = message.trim_start_matches("Error: ").trim();
+        let quoted = core.split('"').nth(1).filter(|q| q.len() > 3);
+        if !core.contains(' ') && self.findings.iter().any(|f| f.text.starts_with("pod ")) {
+            return true;
+        }
+        self.findings.iter().any(|f| {
+            f.text.contains(core)
+                || quoted.is_some_and(|q| f.text.contains(q) && core.contains("pull"))
+        })
+    }
+
     pub fn text(&self) -> String {
         let mut out = format!("{}\n", self.subject);
         if self.findings.is_empty() {
@@ -134,10 +148,15 @@ async fn workload_into(
             }
         }
     }
-    let events = workloads::events(client, Some(&w.namespace), Some(&w.name), 3600)
+    let events = workloads::events(client, Some(&w.namespace), Some(&w.name), 1800)
         .await
         .unwrap_or_default();
     for e in events.iter().filter(|e| e.warning).take(6) {
+        let backoff_known =
+            e.reason == "BackOff" && r.findings.iter().any(|f| f.text.contains("BackOff"));
+        if backoff_known || r.says(&e.message) {
+            continue;
+        }
         r.add(
             "warn",
             format!(

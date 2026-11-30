@@ -725,10 +725,10 @@ export default class Vigie extends View {
   empty(t) {
     return v_flex().size_full().items_center().justify_center().gap(10).text_color(t.dim).text_size(13)
       .child(svg("mods/vigie/vigie.svg").size(36).text_color(t.border))
-      .child(div().child(this.clusters?.length ? "Open a cluster, an app or a workload from the tree" : "No cluster yet"))
-      .child(h_flex().gap(6)
+      .child(div().child(this.clusters === null ? (this.error ? "vigie isn't reachable" : "Loading…") : this.clusters.length ? "Open a cluster, an app or a workload from the tree" : "No cluster yet"))
+      .when(this.clusters !== null, (e) => e.child(h_flex().gap(6)
         .children((this.clusters ?? []).slice(0, 6).map((c) => this.button(`vigie-start-${c.name}`, c.name, (cx) => { if (!this.state(c.name).open) this.toggleCluster(c.name, cx); this.openOverview(c.name, cx); }, { t })))
-        .child(this.button("vigie-empty-add", "+ Add a cluster", (cx) => this.openAdd(cx), { t, primary: !this.clusters?.length })));
+        .child(this.button("vigie-empty-add", "+ Add a cluster", (cx) => this.openAdd(cx), { t, primary: !this.clusters?.length }))));
   }
 
   render(cx) {
