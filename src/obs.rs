@@ -366,20 +366,26 @@ pub struct LogLine {
 }
 
 /// LogQL (Loki) or LogsQL (VictoriaLogs), newest first.
+/// `before`: only lines older than this (unix nanoseconds), to page back through history.
 pub async fn logs(
     client: &kube::Client,
     ep: &Endpoint,
     q: &str,
     range_s: i64,
     limit: usize,
+    before: Option<i128>,
 ) -> Result<Vec<LogLine>> {
-    let end = crate::kube::now();
+    let end_ns = before.map_or(crate::kube::now() as i128 * 1_000_000_000, |b| b - 1);
+    let end = (end_ns / 1_000_000_000) as i64;
     let start = end - range_s;
     if ep.kind == "victorialogs" {
         let qs = query_string(&[
             ("query", q.to_string()),
             ("start", start.to_string()),
-            ("end", end.to_string()),
+            (
+                "end",
+                format!("{}.{:09}", end_ns / 1_000_000_000, end_ns % 1_000_000_000),
+            ),
             ("limit", limit.to_string()),
         ]);
         let text = get(client, ep, &format!("/select/logsql/query?{qs}")).await?;
@@ -409,8 +415,8 @@ pub async fn logs(
     }
     let qs = query_string(&[
         ("query", q.to_string()),
-        ("start", format!("{start}000000000")),
-        ("end", format!("{end}000000000")),
+        ("start", format!("{}", start as i128 * 1_000_000_000)),
+        ("end", end_ns.to_string()),
         ("limit", limit.to_string()),
         ("direction", "backward".into()),
     ]);

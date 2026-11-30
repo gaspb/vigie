@@ -827,8 +827,15 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                     pod_re: obs::pod_regex(&kind, &name),
                 };
                 let q = obs::workload_log_query(ep, &sel, grep.as_deref());
-                let mut lines =
-                    obs::logs(&client, ep, &q, since_s.unwrap_or(3600), tail as usize).await?;
+                let mut lines = obs::logs(
+                    &client,
+                    ep,
+                    &q,
+                    since_s.unwrap_or(3600),
+                    tail as usize,
+                    None,
+                )
+                .await?;
                 lines.reverse();
                 if json_out {
                     return print_json(&lines);
@@ -963,8 +970,15 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 .logs
                 .as_ref()
                 .context("no log backend in this cluster (`vigie discover` looks again)")?;
-            let mut lines =
-                obs::logs(&client, ep, &query, kube::parse_duration(&since)?, limit).await?;
+            let mut lines = obs::logs(
+                &client,
+                ep,
+                &query,
+                kube::parse_duration(&since)?,
+                limit,
+                None,
+            )
+            .await?;
             lines.reverse();
             if json_out {
                 return print_json(&lines);
@@ -1102,7 +1116,8 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             };
             let vars = dashboards::context(namespace.as_deref(), workload);
             let out =
-                dashboards::render(&client, ep, &d, &vars, kube::parse_duration(&since)?).await;
+                dashboards::render(&client, ep, &d, &vars, kube::parse_duration(&since)?, None)
+                    .await;
             if json_out {
                 return print_json(&out);
             }

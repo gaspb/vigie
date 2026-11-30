@@ -1,5 +1,5 @@
 // Small charts drawn with boxes: one bar per point, the last one brighter, hover for its value.
-import { div } from "gpui-kit";
+import { div, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 
 /** `color` (#rgb, #rrggbb or #rrggbbaa) at `alpha` (two hex digits), replacing any alpha it had. */
@@ -54,42 +54,103 @@ export function grafanaUnit(unit, title = "") {
   }
 }
 
-export const clock = (ts) => {
-  const d = new Date(ts * 1000);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+export const clock = (ts, seconds = false) => {
+  const d = new Date(ts * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ""}`;
 };
 
+const pct = (n) => `${Math.max(0, Math.min(100, n)).toFixed(2)}%`;
+
+// Where the pointer is over each chart: chart id → the index of the nearest point.
+const hovers = new Map();
+
+/** Lines (and the area under the first) for several series, drawn as paths: a handful of
+ *  elements whatever the number of points. Hovering shows the values at the nearest time. */
+function plot(id, series, { t, height, colors, format, area = true }) {
+  const all = series.flatMap((s) => s.points.map((p) => p[1]).filter(Number.isFinite));
+  const max = all.length ? Math.max(...all, 0) : 0, min = Math.min(0, ...all);
+  const span = max - min || 1;
+  const times = [...new Set(series.flatMap((s) => s.points.map((p) => p[0])))].sort((a, b) => a - b);
+  const t0 = times[0], t1 = times[times.length - 1], dt = t1 - t0 || 1;
+  const xOf = (ts) => ((ts - t0) / dt) * 100;
+  const xy = (p) => [pct(xOf(p[0])), pct(100 - ((p[1] - min) / span) * 94 - 3)];
+  const layers = [];
+  series.forEach((s, k) => {
+    const pts = s.points.filter((p) => Number.isFinite(p[1]));
+    if (!pts.length) return;
+    const color = colors[k % colors.length];
+    if (area && k === 0 && pts.length > 1) {
+      const poly = [[xy(pts[0])[0], "100%"], ...pts.map(xy), [xy(pts[pts.length - 1])[0], "100%"]];
+      layers.push(window.paint_path(PathBuilder.fill().add_polygon(poly, true).build(), tint(color, "22")).absolute().top(0).left(0).size_full());
+    }
+    let b = PathBuilder.stroke(1.5);
+    pts.forEach((p, i) => { const [x, y] = xy(p); b = i ? b.line_to(x, y) : b.move_to(x, y); });
+    if (pts.length === 1) { const [x, y] = xy(pts[0]); b = b.line_to(x, y); }
+    layers.push(window.paint_path(b.build(), color).absolute().top(0).left(0).size_full());
+  });
+  const at = hovers.get(id);
+  if (at !== undefined && times[at] !== undefined) {
+    const ts = times[at], x = xOf(ts);
+    const near = (s) => s.points.reduce((best, p) => (Math.abs(p[0] - ts) < Math.abs(best[0] - ts) ? p : best), s.points[0]);
+    layers.push(div().absolute().top(0).h_full().w(1).left(pct(x)).bg(t.muted));
+    const box = v_flex().absolute().top(0).px(6).py(4).gap(1).rounded(5).bg(t.popover).border_1().border_color(t.border).text_size(10.5).max_w(260)
+      .child(div().text_color(t.dim).child(clock(ts, true)))
+      .children(series.slice(0, 6).map((s, k) => h_flex().gap(5).items_center()
+        .child(div().w(6).h(6).rounded(3).flex_none().bg(colors[k % colors.length]))
+        .when(series.length > 1, (e) => e.child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(s.name || "value")))
+        .child(div().flex_none().font_semibold().text_color(t.foreground).child(format(near(s)?.[1])))));
+    layers.push(x < 60 ? box.left(pct(x + 1)) : box.right(pct(100 - x + 1)));
+  }
+  return div().id(`${id}-plot`).relative().h(height).w_full().children(layers)
+    .on_mouse_move((e, cx) => {
+      const w = e.bounds?.width || 1, f = Math.max(0, Math.min(1, (e.local_position?.x ?? 0) / w));
+      const target = t0 + f * dt;
+      let best = 0;
+      for (let i = 1; i < times.length; i++) if (Math.abs(times[i] - target) < Math.abs(times[best] - target)) best = i;
+      if (hovers.get(id) !== best) { hovers.set(id, best); cx.notify(); }
+    })
+    .on_hover((on, cx) => { if (!on && hovers.delete(id)) cx.notify(); });
+}
+
 /**
- * `points`: [[unix seconds, value]]. `error`: shown instead of the bars. `note`: a line under the
- * title (the query, the pods).
+ * One series as a line chart: `points` [[unix seconds, value]]. `error` shows instead; `note` is
+ * a line under the title (the query). `bare`: without its own border (inside a card).
  */
 export function barChart(id, points, { t, title, color, format = num, height = 56, error, note, onClick, bare = false }) {
-  const vals = (points ?? []).map((p) => p[1]).filter((v) => Number.isFinite(v));
-  const max = vals.length ? Math.max(...vals) : 0, last = vals.length ? vals[vals.length - 1] : null;
-  const c = color ?? t.accent, scale = max > 0 ? height / max : 0;
+  return lineChart(id, points ? [{ name: title, points }] : null, { t, title, colors: [color ?? t.accent], format, height, error, note, onClick, bare, legend: false });
+}
+
+/** Several series in one chart, with a legend of their last values. */
+export function lineChart(id, series, { t, title, colors, format = num, height = 56, error, note, onClick, bare = false, legend = true, more = 0 }) {
+  const palette = colors ?? [t.accent, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi4];
+  const list = (series ?? []).filter((s) => s.points?.some((p) => Number.isFinite(p[1])));
+  const vals = list.flatMap((s) => s.points.map((p) => p[1]).filter(Number.isFinite));
+  const last = list[0]?.points.filter((p) => Number.isFinite(p[1])).at(-1)?.[1];
+  const max = vals.length ? Math.max(...vals) : null;
   const head = h_flex().gap(8).items_center().text_size(11.5)
-    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(title))
-    .when(vals.length > 0, (e) => e
-      .child(div().font_semibold().text_color(t.foreground).child(format(last)))
-      .child(div().text_color(t.dim).child(`max ${format(max)}`)));
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(title ?? ""))
+    .when(list.length === 1 || !legend, (e) => e.when(last !== undefined, (e) => e.child(div().font_semibold().text_color(t.foreground).child(format(last)))))
+    .when(max !== null, (e) => e.child(div().text_color(t.dim).child(`max ${format(max)}`)))
+    .when(more > 0, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(`+${more} more`)));
   let body;
   if (error) body = div().h(height).text_size(11).text_color(t.ansi1).truncate().child(error);
-  else if (!vals.length) body = div().h(height).flex().items_center().text_size(11).text_color(t.dim).child(points ? "no data" : "loading…");
+  else if (!list.length) body = div().h(height).flex().items_center().text_size(11).text_color(t.dim).child(series ? "no data" : "loading…");
   else {
-    const n = points.length;
+    const times = list.flatMap((s) => s.points.map((p) => p[0]));
     body = v_flex().gap(2)
-      .child(h_flex().id(`${id}-bars`).h(height).items_end().gap(1)
-        .children(points.map((p, i) => div().id(`${id}-${i}`).flex_1().min_w(0).rounded(1)
-          .h(Number.isFinite(p[1]) ? Math.max(1, Math.round(p[1] * scale)) : 0)
-          .bg(tint(c, i === n - 1 ? "ff" : "99")).hover((s) => s.bg(c))
-          .tooltip(`${format(p[1])} · ${clock(p[0])}`))))
-      .child(h_flex().text_size(10).text_color(t.dim).child(div().child(clock(points[0][0]))).child(div().flex_1()).child(div().child(clock(points[n - 1][0]))));
+      .child(plot(id, list, { t, height, colors: palette, format }))
+      .child(h_flex().text_size(10).text_color(t.dim).child(div().child(clock(Math.min(...times)))).child(div().flex_1()).child(div().child(clock(Math.max(...times)))));
   }
+  const legendRows = legend && list.length > 1 ? list.slice(0, 4).map((s, i) => h_flex().gap(6).items_center().text_size(10.5).min_w(0)
+    .child(div().w(8).h(2).flex_none().bg(palette[i % palette.length]))
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(s.name || "value"))
+    .child(div().flex_none().text_color(t.foreground).child(format(s.points.filter((p) => Number.isFinite(p[1])).at(-1)?.[1])))) : [];
   return v_flex().id(id).gap(6).min_w(0).when(!bare, (e) => e.p(10).rounded(8).border_1().border_color(t.border))
     .when(Boolean(onClick), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)))
     .child(head)
     .when(Boolean(note), (e) => e.child(div().text_size(10.5).text_color(t.dim).truncate().child(note)))
-    .child(body);
+    .child(body)
+    .children(legendRows);
 }
 
 /** Several series: one chart each, at most `max`, named by the labels that differ. */
