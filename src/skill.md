@@ -39,8 +39,9 @@ Tailscale: often a `-nb`/`-ts` suffix or an annotation), internal DNS names the 
 VictoriaLogs): vigie checks the URL answers before keeping it, and keeps it over what discovery finds. Tell the user
 which URL you set.
 
-When `vigie ls` shows GRAFANA `found` (not `connected`), `vigie grafana-connect <cluster>` gives you all of Grafana's
-dashboards, every panel run by Grafana (ClickHouse, Postgres… too). It makes a Viewer service account `vigie` in that
-Grafana with its admin login, so ask the user first; on prod it needs `--confirm <cluster>`, only if they asked. When
+`vigie add` and `vigie discover` connect a cluster's Grafana by themselves when it isn't prod and its admin login can
+be read: GRAFANA `connected` in `vigie ls`, all of Grafana's dashboards, every panel run by Grafana (ClickHouse,
+Postgres… too). `found` means it wasn't: on prod, `vigie grafana-connect <cluster> --confirm <cluster>` (it makes a
+Viewer service account `vigie` in that Grafana; only if the user asked). When
 vigie can't read the admin login, it asks for the password in the terminal: let the user run it themselves, or take a
 token they give you with `--token-stdin`. Grafana not found: `--url <its URL>`.

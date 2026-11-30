@@ -723,6 +723,24 @@ export default class Vigie extends View {
     cx.notify();
   }
 
+  /** The engine connects Grafana (the admin login read from the cluster); the list then comes from it. */
+  connectGrafana(tab, cx) {
+    this.confirm(tab, "Connect Grafana", (confirm, cx) => {
+      tab.grafana = { connecting: true };
+      cx.spawn(async (cx) => {
+        try {
+          const out = await call("POST", `/clusters/${enc(tab.cluster)}/grafana/connect`, { confirm });
+          tab.grafana = null;
+          this.flash(`Grafana connected: ${out.dashboards} dashboards`, cx);
+          this.load(cx);
+          this.loadDashboards(tab.cluster, cx, true);
+        } catch (e) { tab.grafana = { error: String(e.message ?? e) }; }
+        cx.notify();
+      });
+      cx.notify();
+    }, cx);
+  }
+
   runConfirmed(tab, confirm, cx) {
     const a = tab.confirming;
     tab.confirming = null;

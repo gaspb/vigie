@@ -219,8 +219,9 @@ pub async fn discover_into(
         eprintln!("  connecting with context {}", c.context);
     }
     let client = k::client(&c).await?;
-    let found = discover::discover_with(&client, progress).await?;
+    let mut found = discover::discover_with(&client, progress).await?;
     apply(&mut c, &found);
+    crate::grafana::auto_connect(name, &c, &client, &mut found.notes).await;
     let mut cfg = config::load()?;
     cfg.clusters.insert(name.to_string(), c.clone());
     config::save(&cfg)?;
@@ -298,8 +299,9 @@ async fn add_cluster(State(e): State<Shared>, Json(r): Json<AddReq>) -> R {
 
 async fn rediscover(State(e): State<Shared>, Path(name): Path<String>) -> R {
     let (mut c, client) = e.cluster(&name).await?;
-    let found = discover::discover(&client).await?;
+    let mut found = discover::discover(&client).await?;
     apply(&mut c, &found);
+    crate::grafana::auto_connect(&name, &c, &client, &mut found.notes).await;
     let mut cfg = config::load()?;
     cfg.clusters.insert(name.clone(), c.clone());
     config::save(&cfg)?;
@@ -708,6 +710,50 @@ async fn object(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
     Ok(Json(o))
 }
 
+#[derive(Deserialize, Default)]
+struct ConnectReq {
+    confirm: Option<String>,
+}
+
+/// `vigie grafana-connect` from the panel: the admin login read from the cluster, a Viewer token
+/// made with it. When the login can't be read, the CLI (which asks for the password) is the way.
+async fn connect_grafana(
+    State(e): State<Shared>,
+    Path(name): Path<String>,
+    body: Option<Json<ConnectReq>>,
+) -> R {
+    let r = body.map(|b| b.0).unwrap_or_default();
+    let (mut c, client) = e.cluster(&name).await?;
+    if c.prod() && r.confirm.as_deref() != Some(name.as_str()) {
+        return Err(bad(format!("{name} is prod: type its name to confirm")));
+    }
+    let ep = match c.grafana.clone() {
+        Some(g) => g,
+        None => {
+            let services = kube::Api::<k8s_openapi::api::core::v1::Service>::all(client.clone())
+                .list(&Default::default())
+                .await
+                .map_err(|e| bad(format!("{}", k::explain(e))))?
+                .items;
+            crate::grafana::find(&client, &services)
+                .await
+                .ok_or_else(|| bad("no Grafana found in this cluster (`vigie grafana-connect --url <its URL>`)"))?
+        }
+    };
+    let token = crate::grafana::connect_auto(&client, &ep).await.map_err(|e| {
+        bad(format!("{e:#}. Run `vigie grafana-connect {name}` in a terminal: it asks for the admin password (used once), or takes a token with --token-stdin"))
+    })?;
+    let n = crate::grafana::check(&client, &ep, &token)
+        .await
+        .map_err(|e| bad(format!("the new token doesn't work: {e:#}")))?;
+    crate::grafana::save_token(&name, &token)?;
+    c.grafana = Some(ep.clone());
+    let mut cfg = config::load()?;
+    cfg.clusters.insert(name.clone(), c);
+    config::save(&cfg)?;
+    Ok(Json(json!({ "grafana": ep.describe(), "dashboards": n })))
+}
+
 async fn list_dashboards(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
     let (c, client) = e.cluster(&name).await?;
     let all = e
@@ -927,6 +973,7 @@ pub fn run() -> Result<()> {
             .route(&format!("{c}/homes"), post(homes))
             .route(&format!("{c}/object"), get(object))
             .route(&format!("{c}/dashboards"), get(list_dashboards))
+            .route(&format!("{c}/grafana/connect"), post(connect_grafana))
             .route(&format!("{c}/dashboards/render"), post(render_dashboard))
             .layer(middleware::from_fn_with_state(engine.clone(), auth))
             .layer(tower_http::catch_panic::CatchPanicLayer::custom(

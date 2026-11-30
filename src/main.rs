@@ -519,8 +519,9 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             if let Some(url) = logs_url {
                 c.logs = Some(discover::logs_url(&client, &url).await?);
             }
-            let found = discover::discover(&client).await?;
+            let mut found = discover::discover(&client).await?;
             serve::apply(&mut c, &found);
+            grafana::auto_connect(&name, &c, &client, &mut found.notes).await;
             let mut cfg = config::load()?;
             cfg.clusters.insert(name.clone(), c.clone());
             config::save(&cfg)?;

@@ -5,7 +5,7 @@
 // or switched on.
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex, Textarea } from "gpui-base";
-import { agents, hc, knownAgents, run, spaces, exec, appHome, shared, setShared } from "herdr";
+import { agents, hc, knownAgents, run, spaces, exec, appHome, shared, setShared, pickFiles } from "herdr";
 import { call } from "./api.js";
 import { copyable } from "./views.js";
 
@@ -81,6 +81,57 @@ async function screenshot() {
   return r.code === 0 ? { path: `${dir}/${name}`, rel: `${SHOTS}/${name}` } : null;
 }
 
+const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const q = (p) => `'${p.replace(/'/g, "'\\''")}'`;
+
+/** An image is copied next to the screenshots (for its thumbnail); other files go as they are. */
+async function keepFile(path) {
+  const name = path.split("/").pop();
+  if (!IMAGE.test(name)) return { path, name };
+  const dir = `${appHome()}/${SHOTS}`, kept = `ask-${Date.now()}-${name.replace(/[^\w.-]/g, "_")}`;
+  const r = await exec("sh", ["-c", `mkdir -p ${q(dir)} && cp ${q(path)} ${q(`${dir}/${kept}`)}`]);
+  return r.code === 0 ? { path, name, rel: `${SHOTS}/${kept}` } : { path, name };
+}
+
+/** The clipboard's image saved as a file (wl-paste, xclip or macOS), or null when it holds none. */
+async function clipboardImage() {
+  const dir = `${appHome()}/${SHOTS}`, name = `paste-${Date.now()}.png`, f = `${dir}/${name}`;
+  const script = `mkdir -p ${q(dir)}; f=${q(f)}
+if command -v wl-paste >/dev/null 2>&1 && t=$(wl-paste --list-types 2>/dev/null | grep -m1 '^image/'); then wl-paste --type "$t" > "$f" 2>/dev/null
+elif command -v xclip >/dev/null 2>&1 && t=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -m1 '^image/'); then xclip -selection clipboard -t "$t" -o > "$f" 2>/dev/null
+elif command -v osascript >/dev/null 2>&1; then osascript -e "set f to open for access POSIX file \"$f\" with write permission" -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1
+fi
+[ -s "$f" ] && echo ok || rm -f "$f"`;
+  const r = await exec("sh", ["-c", script], { timeout: 5000 });
+  return r.stdout?.includes("ok") ? { path: f, name: "pasted image", rel: `${SHOTS}/${name}` } : null;
+}
+
+/** Files to go along: picked, dropped or pasted. */
+function addFiles(view, tab, paths, cx) {
+  const a = tab.ask;
+  if (!a) return;
+  cx.spawn(async (cx) => {
+    for (const p of paths) if (!a.files.some((f) => f.path === p)) a.files.push(await keepFile(p));
+    cx.notify();
+  });
+}
+
+function pasteImage(view, tab, cx, quiet) {
+  const a = tab.ask;
+  if (!a) return;
+  cx.spawn(async (cx) => {
+    const img = await clipboardImage().catch(() => null);
+    if (img) a.files.push(img);
+    else if (!quiet) view.flash("No image in the clipboard (needs wl-paste, xclip or macOS)", cx);
+    cx.notify();
+  });
+}
+
+const filesPart = (tab) => (tab.ask?.files?.length
+  ? [{ id: "files", label: `Files (${tab.ask.files.length})`, on: true,
+    text: ["Files I attached (open them):", ...tab.ask.files.map((f) => `- ${f.path}`)].join("\n") }]
+  : []);
+
 const DRAFT = "vigie.ask.draft";
 
 /** What was attached from other views, kept until sent or cleared: `{question, items: [{key, title, text, shot, homes}]}`. */
@@ -138,7 +189,7 @@ export function openAsk(view, tab, cx) {
   cx.spawn(async (cx) => {
     const shot = await screenshot().catch(() => null);
     const homes = draftHomes();
-    tab.ask = { targets: targets(view, homes), at: 0, sending: false, homes, flip: new Set(), preview: false, shot };
+    tab.ask = { targets: targets(view, homes), at: 0, sending: false, homes, flip: new Set(), preview: false, shot, files: [] };
     tab.ask.at = Math.max(0, tab.ask.targets.findIndex((x) => x.key === view.askChoice));
     loadAgents(view, cx);
     findHome(view, tab, cx);
@@ -173,7 +224,7 @@ const block = (title, lines) => [title, "```", ...lines, "```"].join("\n");
  * lines and pod output stay out on clusters that aren't local/dev/test (`why` says so).
  */
 export function contextParts(view, tab) {
-  if (!tab.cluster) return tab.ask?.shot ? [{ id: "shot", label: "Screenshot", on: true, text: `A screenshot of what I'm looking at in the vigie panel: ${tab.ask.shot.path}` }] : [];
+  if (!tab.cluster) return [...(tab.ask?.shot ? [{ id: "shot", label: "Screenshot", on: true, text: `A screenshot of what I'm looking at in the vigie panel: ${tab.ask.shot.path}` }] : []), ...filesPart(tab)];
   const c = view.cluster(tab.cluster) ?? {};
   const safe = SAFE.includes(c.stage);
   const notSafe = safe ? null : `${c.stage ?? "this"} cluster`;
@@ -218,6 +269,7 @@ export function contextParts(view, tab) {
   const home = tab.ask?.targets[tab.ask.at]?.home;
   if (home) out.push({ id: "repo", fixed: true, on: true, label: "Its repo", text: home.why === "source" ? `You're in the repo with its manifests (${home.repo}).` : `You're in its repo (${home.repo}).` });
   if (tab.ask?.shot) out.push({ id: "shot", label: "Screenshot", on: true, text: `A screenshot of what I'm looking at in the vigie panel: ${tab.ask.shot.path}` });
+  out.push(...filesPart(tab));
   const w = tab.kind === "alert" ? view.labeled(tab.cluster, tab.instances?.[0]?.labels ?? {}) : null;
   const target = tab.kind === "app" ? tab.name : tab.kind === "deploy" && tab.askFollow ? tab.askFollow.app
     : tab.wkind ? `${shortKind(tab.wkind)}/${tab.name} -n ${tab.ns}` : w?.kind ? `${shortKind(w.kind)}/${w.name} -n ${w.ns}` : null;
@@ -294,8 +346,11 @@ export function askBar(view, tab, t) {
   const label = (text) => div().w(44).flex_none().pt(4).text_size(11).text_color(t.dim).child(text);
   const send = (cx) => sendAsk(view, tab, cx);
   return v_flex().flex_none().px(12).py(10).gap(8).bg(t.raised).border_b(1).border_color(t.border).key_context("VigieAsk")
+    .on_drop((e, cx) => addFiles(view, tab, e.paths ?? [], cx))
     .on_key_down((e, cx) => {
       if (["cmd-enter", "ctrl-enter", "secondary-enter"].includes(e.keystroke)) { send(cx); cx.stop_propagation(); }
+      // The text pastes as usual; an image in the clipboard goes along too.
+      else if (["ctrl-v", "cmd-v", "secondary-v"].includes(e.keystroke)) pasteImage(view, tab, cx, true);
       else if (e.keystroke === "escape") { closeAsk(view, tab, cx); cx.stop_propagation(); }
     })
     .child(h_flex().gap(8).items_center()
@@ -324,6 +379,23 @@ export function askBar(view, tab, t) {
       })))
       .when(Boolean(a.shot) && isOn(a, { id: "shot", on: true }), (e) => e.child(div().w(120).h(72).flex_none().rounded(4).overflow_hidden().border_1().border_color(t.border)
         .child(image(a.shot.rel).size_full()))))
+    .child(h_flex().gap(6).items_start()
+      .child(label("Files"))
+      .child(h_flex().flex_1().gap(6).flex_wrap().items_center()
+        .children(a.files.map((f, i) => h_flex().id(`vigie-ask-file-${tab.id}-${i}`).gap(6).px(6).py(3).rounded(6).text_size(11.5)
+          .bg(t.selected).border_1().border_color(t.accent)
+          .when(Boolean(f.rel), (e) => e.child(div().w(40).h(26).flex_none().rounded(3).overflow_hidden().child(image(f.rel).size_full())))
+          .child(div().max_w(220).truncate().child(f.rel ? f.name : `📄 ${f.name}`))
+          .child(div().id(`vigie-ask-file-x-${tab.id}-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.ansi1))
+            .on_click((_e, cx) => { a.files.splice(i, 1); cx.notify(); }).child("×"))))
+        .child(view.button(`vigie-ask-pick-${tab.id}`, "Attach file…", (cx) => {
+          cx.spawn(async (cx) => {
+            const picked = await pickFiles({ prompt: "Attach", multiple: true }).catch(() => null);
+            if (picked?.length) addFiles(view, tab, picked, cx);
+          });
+        }, { t }))
+        .child(view.button(`vigie-ask-paste-${tab.id}`, "Paste image", (cx) => pasteImage(view, tab, cx, false), { t }))
+        .child(div().text_size(11).text_color(t.dim).child("or drop files here, or Ctrl+V an image"))))
     .when(a.preview, (e) => e.child(v_flex().id(`vigie-ask-preview-${tab.id}`).max_h(260).overflow_y_scroll().p(8).rounded(6).bg(t.background)
       .border_1().border_color(t.border).font_family(font.font_family).text_size(11)
       .child(copyable(`vigie-ask-text-${tab.id}`, context(view, tab, view.askInput.value())))))

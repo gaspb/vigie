@@ -2,7 +2,6 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, TextView, Scrollbar } from "gpui-base";
 import { barChart, lineChart, seriesCharts, fmt, tint, clock, grafanaUnit } from "./chart.js";
-import { run } from "herdr";
 import { askBar } from "./ask.js";
 
 export const RANGES = ["15m", "1h", "6h", "24h"];
@@ -474,15 +473,20 @@ export function helpBody(view, t) {
 
 const SCOPES = [["workload", "About a workload"], ["pod", "About a pod"], ["namespace", "About a namespace"], ["cluster", "The cluster"]];
 
-/** Grafana found but not connected: connecting (in a terminal: it may ask for the admin password) reads all of it. */
+/** Grafana found but not connected: the engine connects it (the admin login read from the cluster). */
 function connectGrafana(view, tab, t) {
-  const c = view.cluster(tab.cluster);
+  const c = view.cluster(tab.cluster), g = tab.grafana;
   if (!c?.grafana || c.grafana_connected) return null;
-  return h_flex().mx(12).mt(10).p(10).gap(10).items_center().rounded(8).border_1().border_color(tint(t.accent, "66")).bg(tint(t.accent, "12")).text_size(12)
-    .child(div().flex_1().min_w(0).child(`Grafana is in ${tab.cluster}: connect it to see all its dashboards, every panel run by Grafana (SQL ones too). vigie makes a read-only service account for it.`))
-    .child(view.button(`vigie-dl-connect-${tab.id}`, "Connect Grafana", () => run("terminal.open", {
-      argv: ["vigie", "grafana-connect", tab.cluster], folder: view.folder(), place: "right", name: `vigie · Grafana · ${tab.cluster}`,
-    }), { t, color: t.accent }));
+  const command = `vigie grafana-connect ${tab.cluster}`;
+  return v_flex().mx(12).mt(10).p(10).gap(8).rounded(8).border_1().border_color(tint(g?.error ? t.ansi1 : t.accent, "66")).bg(tint(g?.error ? t.ansi1 : t.accent, "12")).text_size(12)
+    .child(h_flex().gap(10).items_center()
+      .child(div().flex_1().min_w(0).child(`Grafana is in ${tab.cluster}: connect it to see all its dashboards, every panel run by Grafana (SQL ones too). vigie makes a read-only service account for it.`))
+      .child(view.button(`vigie-dl-connect-${tab.id}`, g?.connecting ? "Connecting…" : "Connect Grafana", (cx) => view.connectGrafana(tab, cx), { t, primary: true, disabled: Boolean(g?.connecting) })))
+    .when(Boolean(g?.error), (e) => e.child(copyable(`vigie-dl-connect-err-${tab.id}`, g.error))
+      .child(h_flex().gap(8).items_center()
+        .child(div().text_color(t.muted).child("In a terminal on this machine:"))
+        .child(div().font_family(view.font().font_family).child(command))
+        .child(view.button(`vigie-dl-connect-copy-${tab.id}`, "Copy", (cx) => view.copy(command, "the command", cx), { t }))));
 }
 
 export function dashboardsBody(view, tab, t) {
@@ -494,6 +498,7 @@ export function dashboardsBody(view, tab, t) {
   return v_flex().id(`vigie-dl-${tab.id}`).size_full().overflow_y_scroll().pb(16)
     .child(toolbar(t, [div().font_semibold().child("Grafana dashboards"), div().text_size(11.5).text_color(t.dim).child(`${d.list.length} in ${tab.cluster}, ${from}`)],
       [view.button(`vigie-dl-reload-${tab.id}`, "↻", (cx) => view.loadDashboards(tab.cluster, cx, true), { t })]))
+    .child(bars(view, tab, t))
     .when(Boolean(connectGrafana(view, tab, t)), (e) => e.child(connectGrafana(view, tab, t)))
     .when(!d.list.length, (e) => e.child(dimText(t, "None found: vigie reads ConfigMaps labelled grafana_dashboard (kube-prometheus-stack, Grafana's sidecar) and grafana-operator's GrafanaDashboards.")))
     .children(SCOPES.map(([scope, label]) => [scope, label, list.filter((x) => x.scope === scope)]).filter(([, , xs]) => xs.length).map(([scope, label, xs]) =>
