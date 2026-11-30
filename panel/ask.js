@@ -1,7 +1,7 @@
 // Asking an agent about what you're looking at: your question, then what the agent needs (the
 // cluster and its stage, the app or workload, what's wrong with it, how to look further with the
 // vigie CLI). A new agent in its own tab by default; Tab picks another, or one running in this
-// space. Log lines only go along from local/dev/test clusters.
+// space. Log lines only go along from local/dev/test clusters, unless picked by hand.
 import { div } from "gpui-kit";
 import { h_flex, Input } from "gpui-base";
 import { agents, hc, knownAgents, run } from "herdr";
@@ -76,7 +76,11 @@ export function context(view, tab, question) {
     parts.push("", `Argo CD: ${a.sync} · ${a.health}; source ${a.sources?.[0] ?? "?"} ${a.path ?? ""} @ ${a.target_revision ?? "?"}, synced to ${a.revision ?? "?"}.`);
   }
   if (tab.kind === "query" && tab.inputState) parts.push("", "Query:", "```", tab.inputState.value(), "```");
-  if (tab.kind === "logs" && safe && tab.lines?.length) {
+  if (tab.kind === "logs" && tab.pickedLines?.length) {
+    // Picked by hand: they go along whatever the stage.
+    const picked = tab.pickedLines;
+    parts.push("", `The log lines I picked (${picked.length}${picked.length > 300 ? ", the first 300" : ""}):`, "```", ...picked.slice(0, 300), "```");
+  } else if (tab.kind === "logs" && safe && tab.lines?.length) {
     parts.push("", "Last log lines:", "```", ...tab.lines.slice(-30).map((l) => `${l.pod ?? ""} ${l.line}`), "```");
   }
   const target = tab.kind === "app" ? tab.name : tab.wkind ? `${shortKind(tab.wkind)}/${tab.name} -n ${tab.ns}` : null;
@@ -122,6 +126,13 @@ function targetName(target) {
   return `${g.app ?? g.title ?? "agent"} · ${g.tab_name ?? g.address}${g.status ? ` · ${g.status}` : ""}`;
 }
 
+function about(view, tab) {
+  const n = tab.kind === "logs" ? tab.picked?.size ?? 0 : 0;
+  if (!n) return `about ${tab.title}`;
+  const stage = view.cluster(tab.cluster)?.stage;
+  return `about ${n} picked entr${n === 1 ? "y" : "ies"}${SAFE.includes(stage) ? "" : ` (they go along, on ${stage ?? "this cluster"})`}`;
+}
+
 export function askBar(view, tab, t) {
   const a = tab.ask, name = targetName(a.targets[a.at]);
   return h_flex().h(40).flex_none().px(10).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border).key_context("VigieAsk")
@@ -129,7 +140,7 @@ export function askBar(view, tab, t) {
     .child(div().id(`vigie-ask-agent-${tab.id}`).px(8).py(2).rounded(5).text_size(12).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { nextTarget(view, a); cx.notify(); })
       .child(a.targets.length > 1 ? `${name} ▾` : name))
-    .child(div().text_size(12).text_color(t.muted).child(`about ${tab.title}`))
+    .child(div().text_size(12).text_color(t.muted).child(about(view, tab)))
     .child(h_flex().h(28).flex_1().min_w(120).px(8).items_center().rounded(6).border_1().border_color(t.accent).bg(t.background)
       .child(Input.new(view.askInput).flex_1().h_full().text_size(12)))
     .child(div().text_size(11).text_color(t.dim).child(a.sending ? "sending…" : "Enter · Tab another agent · Esc"));

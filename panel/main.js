@@ -7,9 +7,10 @@ import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
+import { logsBody, visibleEntries } from "./logs.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
-import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
+import { overviewBody, appBody, workloadBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
 // Views that open in place of the one shown (a breadcrumb leads back); the others get a tab.
@@ -91,8 +92,10 @@ export default class Vigie extends View {
   // ── data ──────────────────────────────────────────────────────────────
 
   load(cx, quiet = false) {
-    if (this.loading) return;
+    // One at a time; a call during a load runs once it's done (an add would miss its discovery otherwise).
+    if (this.loading) { this.reloadAfter = true; return; }
     this.loading = true;
+    this.reloadAfter = false;
     cx.spawn(async (cx) => {
       try {
         const out = await this.api("GET", "/clusters");
@@ -106,7 +109,11 @@ export default class Vigie extends View {
         if (this.clusters.some((c) => c.discovering)) cx.timer.after(3000, (cx) => this.load(cx, true));
       } catch (e) {
         if (!quiet || !this.clusters) this.error = missing(e) ? `vigie is not installed. ${INSTALL}` : String(e.message ?? e);
-      } finally { this.loading = false; cx.notify(); }
+      } finally {
+        this.loading = false;
+        cx.notify();
+        if (this.reloadAfter) this.load(cx, true);
+      }
     });
   }
 
@@ -470,7 +477,7 @@ export default class Vigie extends View {
     cx.spawn(async (cx) => {
       try {
         const out = await call("GET", path);
-        const atEnd = !tab.lines || (tab.follow && !tab.sel);
+        const atEnd = !tab.lines || (tab.follow && !tab.picked?.size);
         tab.lines = out.lines; tab.query = out.query ?? null; tab.error = null; tab.loadedAt = Date.now();
         if (atEnd && tab.lines.length) this.followEnd(tab);
       } catch (e) { if (!quiet || !tab.lines) tab.error = String(e.message ?? e); }
@@ -481,7 +488,7 @@ export default class Vigie extends View {
 
   /** Shows the last line, in whichever list the logs are in. */
   followEnd(tab) {
-    const n = tab.lines?.length ?? 0;
+    const n = visibleEntries(tab).length;
     if (!n) return;
     if (tab.wrap) tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
     else tab.scroll.scroll_to_bottom();

@@ -17,6 +17,7 @@ pub const PANEL: Mod = Mod {
         "chart.js",
         "ask.js",
         "views.js",
+        "logs.js",
         "alerts.js",
         "prefs.js",
         "vigie.svg"
