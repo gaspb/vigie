@@ -5,7 +5,7 @@
 // or switched on.
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex, Textarea } from "gpui-base";
-import { agents, hc, knownAgents, run, spaces, exec, appHome } from "herdr";
+import { agents, hc, knownAgents, run, spaces, exec, appHome, shared, setShared } from "herdr";
 import { call } from "./api.js";
 import { copyable } from "./views.js";
 
@@ -42,10 +42,10 @@ function findHome(view, tab, cx) {
       const out = await call("POST", `/clusters/${encodeURIComponent(tab.cluster)}/homes`, { folders: local.map((s) => s.folder), ...what });
       const a = tab.ask;
       if (!a) return;
-      a.homes = out.homes.flatMap((h) => {
+      a.homes = uniqueHomes([...out.homes.flatMap((h) => {
         const space = local.find((s) => s.folder === h.folder && s.id === view.spaceId) ?? local.find((s) => s.folder === h.folder);
         return space ? [{ space, folder: h.folder, repo: h.repo, why: h.why }] : [];
-      }).filter((h, i, all) => all.findIndex((x) => x.space.id === h.space.id) === i);
+      }), ...draftHomes()]);
       a.missing = !a.homes.length && out.sources[0] ? out.sources[0].replace(/^https?:\/\/|^git@|\.git$/g, "").replace(":", "/") : null;
       a.targets = targets(view, a.homes);
       a.at = Math.max(0, a.targets.findIndex((x) => x.key === view.askChoice));
@@ -81,16 +81,68 @@ async function screenshot() {
   return r.code === 0 ? { path: `${dir}/${name}`, rel: `${SHOTS}/${name}` } : null;
 }
 
+const DRAFT = "vigie.ask.draft";
+
+/** What was attached from other views, kept until sent or cleared: `{question, items: [{key, title, text, shot, homes}]}`. */
+export function draft() {
+  return shared(DRAFT) ?? null;
+}
+
+function saveDraft(d) {
+  setShared(DRAFT, d?.items?.length ? d : null);
+}
+
+export function clearDraft(cx) {
+  saveDraft(null);
+  cx.notify();
+}
+
+function dropItem(key, cx) {
+  const d = draft();
+  if (d) saveDraft({ ...d, items: d.items.filter((x) => x.key !== key) });
+  cx.notify();
+}
+
+const tabKey = (tab) => `${tab.cluster}:${tab.kind}:${tab.title}`;
+
+/** Puts what goes along from this view aside, to ask about with what's attached elsewhere. */
+export function attach(view, tab, cx) {
+  const a = tab.ask;
+  const parts = contextParts(view, tab).filter((p) => isOn(a, p) && !["how", "repo"].includes(p.id));
+  const d = draft() ?? { items: [] };
+  const key = tabKey(tab);
+  const item = { key, title: tab.cluster ? `${tab.title} · ${tab.cluster}` : tab.title, text: parts.map((p) => p.text).join("\n\n"),
+    shot: parts.some((p) => p.id === "shot") ? a.shot : null,
+    homes: a.homes.map((h) => ({ space: h.space.id, folder: h.folder, repo: h.repo, why: h.why })) };
+  saveDraft({ question: view.askInput.value(), items: [...d.items.filter((x) => x.key !== key), item] });
+  tab.ask = null;
+  view.flash(`Attached ${tab.title}: ask from any view`, cx);
+  cx.notify();
+}
+
+/** The places attached views' repos are in, as targets want them. */
+function draftHomes() {
+  const all = spaces();
+  return (draft()?.items ?? []).flatMap((x) => x.homes ?? []).flatMap((h) => {
+    const space = all.find((s) => s.id === h.space);
+    return space ? [{ ...h, space }] : [];
+  });
+}
+
+const uniqueHomes = (homes) => homes.filter((h, i, all) => all.findIndex((x) => x.space.id === h.space.id) === i);
+
 export function openAsk(view, tab, cx) {
   const list = targets(view);
   if (!list.length && view.installedAgents) { view.flash("No agent found: install one (Claude Code, Codex…) or start one in a pane", cx); return; }
   if ((tab.kind === "app" || tab.kind === "workload") && !tab.why) view.loadWhy(tab, cx);
   cx.spawn(async (cx) => {
     const shot = await screenshot().catch(() => null);
-    tab.ask = { targets: list, at: Math.max(0, list.findIndex((x) => x.key === view.askChoice)), sending: false, homes: [], flip: new Set(), preview: false, shot };
+    const homes = draftHomes();
+    tab.ask = { targets: targets(view, homes), at: 0, sending: false, homes, flip: new Set(), preview: false, shot };
+    tab.ask.at = Math.max(0, tab.ask.targets.findIndex((x) => x.key === view.askChoice));
     loadAgents(view, cx);
     findHome(view, tab, cx);
-    view.askInput.set_value("");
+    view.askInput.set_value(draft()?.question ?? "");
     view.askInput.focus();
     cx.notify();
   });
@@ -121,6 +173,7 @@ const block = (title, lines) => [title, "```", ...lines, "```"].join("\n");
  * lines and pod output stay out on clusters that aren't local/dev/test (`why` says so).
  */
 export function contextParts(view, tab) {
+  if (!tab.cluster) return tab.ask?.shot ? [{ id: "shot", label: "Screenshot", on: true, text: `A screenshot of what I'm looking at in the vigie panel: ${tab.ask.shot.path}` }] : [];
   const c = view.cluster(tab.cluster) ?? {};
   const safe = SAFE.includes(c.stage);
   const notSafe = safe ? null : `${c.stage ?? "this"} cluster`;
@@ -179,8 +232,12 @@ const isOn = (a, p) => p.fixed || (a?.flip.has(p.id) ? !p.on : p.on);
 
 /** The question, then what goes along. */
 export function context(view, tab, question) {
+  const items = (draft()?.items ?? []).filter((x) => x.key !== tabKey(tab));
   const parts = contextParts(view, tab).filter((p) => isOn(tab.ask, p));
-  return [question.trim() || "What's wrong here, and how do I fix it?", ...parts.map((p) => p.text)].join("\n\n");
+  return [question.trim() || "What's wrong here, and how do I fix it?",
+    ...items.map((x) => `From ${x.title}:\n${x.text}`),
+    ...(items.length && parts.length ? [`And from ${tab.title}${tab.cluster ? ` · ${tab.cluster}` : ""}, where I am now:`] : []),
+    ...parts.map((p) => p.text)].join("\n\n");
 }
 
 export const shortKind = (k) => ({ Deployment: "deploy", StatefulSet: "sts", DaemonSet: "ds", CronJob: "cj" })[k] ?? k;
@@ -194,6 +251,7 @@ export function sendAsk(view, tab, cx) {
     const home = target.home;
     run("tab.new", { name: `Ask · ${tab.title}`, ...(home ? { space: home.space.id } : {}), folder: home?.folder ?? view.folder(), argv: target.fresh.run, task: text, focus: true });
     tab.ask = null;
+    saveDraft(null);
     view.flash(home ? `Asked a new ${target.fresh.name} in ${home.space.name}` : `Asked a new ${target.fresh.name} in its own tab`, cx);
     cx.notify();
     return;
@@ -205,6 +263,7 @@ export function sendAsk(view, tab, cx) {
       const r = await hc(["send", agent.address, text]);
       if (r.code !== 0) throw new Error(r.stderr.trim() || `hc send exited with ${r.code}`);
       tab.ask = null;
+      saveDraft(null);
       run("agent.focus", { terminal: agent.address });
       view.flash(`Sent to ${agent.app ?? agent.title} (${agent.address})`, cx);
     } catch (e) { a.sending = false; view.flash(String(e.message ?? e), cx); }
@@ -253,7 +312,12 @@ export function askBar(view, tab, t) {
       .when(Boolean(a.missing), (e) => e.child(div().pt(4).text_size(11).text_color(t.dim).child(`no space has ${a.missing} open`))))
     .child(h_flex().gap(6).items_start()
       .child(label("With"))
-      .child(h_flex().flex_1().gap(6).flex_wrap().children(parts.filter((p) => !p.fixed).map((p) => {
+      .child(h_flex().flex_1().gap(6).flex_wrap()
+        .children((draft()?.items ?? []).filter((x) => x.key !== tabKey(tab)).map((x, i) => h_flex().id(`vigie-ask-att-${tab.id}-${i}`).gap(6).px(8).py(3).rounded(6)
+          .text_size(11.5).bg(t.selected).border_1().border_color(t.accent)
+          .child(div().child(`📎 ${x.title}`))
+          .child(div().id(`vigie-ask-att-x-${tab.id}-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.ansi1)).on_click((_e, cx) => dropItem(x.key, cx)).child("×"))))
+        .children(parts.filter((p) => !p.fixed).map((p) => {
         const on = isOn(a, p);
         return pill(`vigie-ask-part-${tab.id}-${p.id}`, t, `${on ? "✓" : "○"} ${p.label}${!on && p.why ? ` · off: ${p.why}` : ""}`, on,
           (cx) => { if (a.flip.has(p.id)) a.flip.delete(p.id); else a.flip.add(p.id); cx.notify(); });
@@ -266,6 +330,7 @@ export function askBar(view, tab, t) {
     .child(h_flex().gap(6).items_center()
       .child(view.button(`vigie-ask-send-${tab.id}`, "Send", send, { t, primary: true, disabled: !a.targets.length }))
       .child(view.button(`vigie-ask-preview-btn-${tab.id}`, a.preview ? "Hide what goes along" : "Show what goes along", (cx) => { a.preview = !a.preview; cx.notify(); }, { t }))
+      .when(Boolean(tab.cluster), (e) => e.child(view.button(`vigie-ask-attach-${tab.id}`, "Attach and keep looking", (cx) => attach(view, tab, cx), { t })))
       .child(view.button(`vigie-ask-copy-${tab.id}`, "Copy", (cx) => view.copy(context(view, tab, view.askInput.value()), "the question and its context", cx), { t }))
       .child(div().flex_1())
       .child(view.button(`vigie-ask-cancel-${tab.id}`, "Cancel", (cx) => closeAsk(view, tab, cx), { t })));

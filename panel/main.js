@@ -6,7 +6,7 @@ import { v_flex, h_flex, InputState, TextareaState, Input, Scrollbar, ScrollHand
 import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
-import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
+import { openAsk, closeAsk, sendAsk, nextTarget, shortKind, draft, clearDraft } from "./ask.js";
 import { logsBody, visibleEntries } from "./logs.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
@@ -807,6 +807,16 @@ export default class Vigie extends View {
       .child(label);
   }
 
+  /** What's attached for an agent, waiting while you look elsewhere. */
+  attachedBar(tab, t) {
+    const items = draft().items;
+    return h_flex().h(36).flex_none().px(12).gap(8).items_center().border_t(1).border_color(t.border).bg(t.raised).text_size(12)
+      .child(div().text_color(t.accent).child(`📎 ${items.length} attached`))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(items.map((x) => x.title).join(" · ")))
+      .child(this.button("vigie-attached-ask", tab?.cluster ? "Ask, with this view" : "Ask", (cx) => { if (tab) openAsk(this, tab, cx); }, { t, primary: true, disabled: !tab }))
+      .child(this.button("vigie-attached-clear", "Clear", (cx) => clearDraft(cx), { t }));
+  }
+
   // ── tree ──────────────────────────────────────────────────────────────
 
   /**
@@ -1184,7 +1194,8 @@ export default class Vigie extends View {
             .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
             .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))
             .when(tab?.kind === "alerts", (e) => e.child(alertsBody(this, tab, t)))
-            .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t)))))))
+            .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t))))
+          .when(Boolean(draft()?.items?.length) && !tab?.ask, (e) => e.child(this.attachedBar(tab, t))))))
       .when(Boolean(this.ctx), (e) => e.child(menuLayer(this, t, settings().zoom ?? 1)))
       .when(Boolean(this.toast), (e) => e.child(div().absolute().bottom(14).right(14).px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).child(this.toast)));
   }
