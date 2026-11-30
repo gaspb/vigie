@@ -9,7 +9,7 @@ import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind, draft, clearDraft } from "./ask.js";
 import { logsBody, visibleEntries } from "./logs.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
-import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
+import { prefs, toggleIn, setSection, toggleView, forget } from "./prefs.js";
 import { loadDeploys, deployBody, shortState, worst, stateColor } from "./deploys.js";
 import { overviewBody, appBody, workloadBody, queryBody, objectBody, alertBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
@@ -189,6 +189,7 @@ export default class Vigie extends View {
       try {
         await call("DELETE", `/clusters/${enc(name)}`);
         delete this.states[name];
+        forget(name);
         for (const t of this.tabs.filter((x) => x.cluster === name)) this.closeTab(t.id, cx);
         this.flash(`Removed ${name} (its kubeconfig context stays)`, cx);
         this.load(cx);

@@ -503,6 +503,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 bail!("no cluster named {name}");
             }
             config::save(&cfg)?;
+            grafana::forget_token(&name)?;
             println!("removed {name}");
             Ok(())
         }

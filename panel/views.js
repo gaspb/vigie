@@ -101,7 +101,7 @@ function whyBox(view, tab, t, font) {
       .child(div().text_size(12).font_semibold().child(r.healthy ? "Nothing wrong found" : "What's wrong"))
       .child(div().flex_1())
       .child(view.button(`vigie-why-copy-${tab.id}`, "Copy", (cx) => view.copy(w.text, "the report", cx), { t }))
-      .child(view.button(`vigie-why-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t })))
+      .child(view.button(`vigie-why-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true })))
     .children(r.findings.map((f, i) => h_flex().id(`vigie-why-${tab.id}-${i}`).gap(8).items_start().text_size(12)
       .child(div().w(10).flex_none().text_color(mark[f.level]?.[1] ?? t.dim).child(mark[f.level]?.[0] ?? "·"))
       .child(div().flex_1().min_w(0).child(copyable(`vigie-why-${tab.id}-${i}-t`, f.text)))))
@@ -206,7 +206,7 @@ export function appBody(view, tab, t) {
       view.button(`vigie-app-refresh-${tab.id}`, "Refresh", (cx) => view.appAction(tab, "refresh", cx), { t }),
       view.button(`vigie-app-sync-${tab.id}`, "Sync", (cx) => view.confirm(tab, "Sync", (confirm, cx) => view.appAction(tab, "sync", cx, confirm), cx), { t, primary: a.sync !== "Synced" }),
       view.button(`vigie-app-why-${tab.id}`, "Why?", (cx) => view.loadWhy(tab, cx), { t }),
-      view.button(`vigie-app-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
+      view.button(`vigie-app-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true }),
       view.button(`vigie-app-reload-${tab.id}`, "↻", (cx) => view.loadApp(tab, cx), { t }),
     ]))
     .child(bars(view, tab, t))
@@ -288,7 +288,7 @@ export function workloadBody(view, tab, t) {
       view.button(`vigie-wl-logs-${tab.id}`, "Logs", (cx) => view.openLogs(tab.cluster, w.kind, w.namespace, w.name, null, cx), { t, primary: true }),
       w.kind !== "CronJob" && view.button(`vigie-wl-restart-${tab.id}`, "Restart", (cx) => view.confirm(tab, "Restart", (confirm, cx) => view.restart(tab, confirm, cx), cx), { t }),
       view.button(`vigie-wl-why-${tab.id}`, "Why?", (cx) => view.loadWhy(tab, cx), { t }),
-      view.button(`vigie-wl-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
+      view.button(`vigie-wl-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true }),
       view.button(`vigie-wl-reload-${tab.id}`, "↻", (cx) => view.loadWorkload(tab, cx, true), { t }),
     ].filter(Boolean)))
     .child(bars(view, tab, t))
@@ -354,7 +354,7 @@ export function queryBody(view, tab, t) {
       seg(`vigie-q-range-${tab.id}`, t, RANGES, tab.range, (x, cx) => { tab.range = x; view.runQuery(tab, cx); }),
     ], [
       view.button(`vigie-q-run-${tab.id}`, tab.running ? "Running…" : "▶ Run", (cx) => view.runQuery(tab, cx), { t, primary: true, disabled: tab.running }),
-      view.button(`vigie-q-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
+      view.button(`vigie-q-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true }),
     ]))
     .child(bars(view, tab, t))
     .child(v_flex().id(`vigie-q-body-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().pb(16)
@@ -427,7 +427,7 @@ export function alertBody(view, tab, t) {
     .child(toolbar(t, [div().font_semibold().child(tab.alertname), chip(t, tab.severity ?? "warning", sevColor),
       div().text_size(11.5).text_color(t.dim).child(tab.ns ? `in ${tab.ns}` : "")],
       [resolved ? chip(t, "resolved", t.ansi2) : div().text_size(11.5).text_color(t.dim).child(`${list.length} firing`),
-        view.button(`vigie-alert-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t })]))
+        view.button(`vigie-alert-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t, primary: true })]))
     .child(v_flex().id(`vigie-alert-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().pb(14)
       .children(list.length ? list.map(instance) : [dimText(t, view.alerts ? "No details for this alert." : "Checking…")]));
 }

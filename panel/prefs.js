@@ -36,6 +36,13 @@ export function setSection(cluster, section, open) {
   update(cluster, (p) => { p.sections[section] = open; });
 }
 
+/** A removed cluster's choices go with it (a cluster added again under its name starts afresh). */
+export function forget(cluster) {
+  const p = all();
+  delete p[cluster];
+  save(p);
+}
+
 /** A view pinned to the sidebar: `{key, title, spec}`, `spec` what reopens it. */
 export function toggleView(cluster, view) {
   update(cluster, (p) => {

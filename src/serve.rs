@@ -317,6 +317,7 @@ async fn remove_cluster(State(e): State<Shared>, Path(name): Path<String>) -> R 
         ));
     }
     config::save(&cfg)?;
+    let _ = crate::grafana::forget_token(&name);
     e.clients.lock().await.remove(&name);
     Ok(Json(json!({ "ok": true })))
 }

@@ -93,7 +93,7 @@ export function deployBody(view, tab, t) {
         .child(copyable(`${id}-ev`, evidence.join("\n")))))
       .child(h_flex().gap(6).pt(4)
         .child(view.button(`${id}-app`, "App", (cx) => view.openApp(f.cluster, f.namespace, f.app, cx), { t }))
-        .when(f.state !== "done", (e) => e.child(view.button(`${id}-ask`, "Ask agent", (cx) => { tab.askFollow = f; tab.cluster = f.cluster; view.ask(tab, cx); }, { t })))
+        .when(f.state !== "done", (e) => e.child(view.button(`${id}-ask`, "Ask agent", (cx) => { tab.askFollow = f; tab.cluster = f.cluster; view.ask(tab, cx); }, { t, primary: true })))
         .when(Boolean(name), (e) => e.child(view.button(`${id}-logs`, "Logs", (cx) => view.openLogs(f.cluster, kind, ns, name, null, cx), { t })))
         .when(f.evidence.length > 0, (e) => e.child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(f.evidence.join("\n"), "what went wrong", cx), { t }))));
   };
