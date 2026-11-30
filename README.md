@@ -128,19 +128,26 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
 
 ![](docs/overview.png)
 
-- **Tree**: your clusters (stage colour, how many things need a look), then this repo's apps, the other Argo CD apps,
-  and namespaces → workloads. The filter narrows apps, namespaces and workloads.
+- **Tree**: your clusters (stage colour, how many things need a look), then what you pinned, this repo's apps, the
+  other Argo CD apps, and namespaces → workloads. A section with more than 8 entries starts closed and still shows
+  what needs a look ("29 more, all fine"); click its header to open or close it. Right-click an app, a namespace or a
+  workload to pin it to the top or hide it ("3 hidden" brings them back). The filter searches everything.
+- **Views**: opening an app, a workload, logs or a dashboard replaces what's shown, with a breadcrumb back (Esc goes
+  back one); Ctrl/Cmd+click or Shift+click opens it in a tab of its own. **Pin** (in the breadcrumb bar) keeps a view
+  in the sidebar as it is, logs with their filter and range, a dashboard for its workload, a query.
 - **Needs a look**: apps not synced or healthy, failing workloads and pods, the last hour's warnings, nodes.
 - **App**: sync and health, the last sync, what's wrong (opened by itself when it isn't healthy), CPU and memory of
-  its workloads, its resources (a workload opens it, anything else shows the object), its history. **Refresh**,
+  its workloads, its resources by kind (workloads and kinds with a problem first; the rest closed when there are
+  many; a workload opens it, anything else shows the object), its history. **Refresh**,
   **Sync**, **Ask agent**.
 
   ![](docs/app.png)
 
 - **Workload**: CPU, memory and restarts, its pods (click for their logs, right-click to delete one), **the metrics it
   exposes itself** (click one to chart it: a rate for counters, p95 for histograms), events. **Logs**, **Restart**.
-- **Logs**: merged from all the workload's pods, following; **History** asks Loki or VictoriaLogs instead. A filter, a
-  time range, click a line to copy it.
+- **Logs**: merged from all the workload's pods, following; **History** asks Loki or VictoriaLogs instead. Terminal
+  colors are taken out; long lines wrap (**Wrap** off: one line each, scrolling sideways). Click a line to read it
+  whole below the list (JSON indented), select it or copy it. A filter, a time range.
 
   ![](docs/logs.png)
 

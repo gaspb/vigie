@@ -227,20 +227,46 @@ export function appBody(view, tab, t) {
             .child(barChart(`vigie-app-mem-${tab.id}-${i}`, m?.memory?.error ? null : m?.memory, { t, title: `${r.name} · memory`, format: fmt.bytes, height: 40, color: t.ansi5, error: m?.memory?.error }));
         })),
       ])))
-      .child(section(t, `Resources · ${d.resources.length}`, d.resources.map((r, i) => line(`vigie-app-res-${tab.id}-${i}`, t, [
-        div().w(8).h(8).rounded(4).flex_none().bg(r.health ? healthColor(t, r.health) : t.border),
-        div().w(110).flex_none().truncate().text_color(t.dim).child(r.kind),
-        div().w(220).flex_none().truncate().font_semibold().child(r.name),
-        chip(t, r.status ?? "", healthColor(t, r.status)),
-        div().flex_1().min_w(0).truncate().text_color(t.dim).child(r.message ?? r.health ?? ""),
-      ], (cx) => WORKLOAD_KINDS.includes(r.kind)
-        ? view.openWorkload(tab.cluster, r.kind, r.namespace ?? a.destination, r.name, cx)
-        : view.openObject(tab.cluster, r.group ?? "", r.kind, r.namespace, r.name, cx)))))
+      .child(section(t, `Resources · ${d.resources.length}`, resourceGroups(view, tab, t, d.resources, a)))
       .when(d.history.length > 0, (e) => e.child(section(t, "History", d.history.slice(0, 8).map((h, i) => line(`vigie-app-hist-${tab.id}-${i}`, t, [
         div().w(40).flex_none().text_color(t.dim).child(`#${h.id}`),
         div().w(90).flex_none().font_family(font.font_family).child(String(h.revision ?? "").slice(0, 8)),
         div().flex_1().text_color(t.dim).child(h.deployed_at ?? ""),
       ], (cx) => view.copy(h.revision ?? "", "the revision", cx)))))));
+}
+
+const resourceBad = (r) => (r.health && !["Healthy", "Suspended"].includes(r.health)) || (r.status && r.status !== "Synced");
+
+/** An app's resources by kind: workloads first, then kinds with a problem; a kind with nothing
+ *  wrong starts closed when the app has many resources. */
+function resourceGroups(view, tab, t, resources, a) {
+  const kinds = new Map();
+  for (const r of resources) kinds.set(r.kind, [...(kinds.get(r.kind) ?? []), r]);
+  const rank = ([kind, rs]) => (WORKLOAD_KINDS.includes(kind) ? 0 : rs.some(resourceBad) ? 1 : 2);
+  const groups = [...kinds.entries()].sort((x, y) => rank(x) - rank(y) || x[0].localeCompare(y[0]));
+  tab.groups ??= {};
+  const rows = [];
+  groups.forEach(([kind, rs], g) => {
+    const bad = rs.filter(resourceBad).length;
+    const open = tab.groups[kind] ?? (resources.length <= 12 || rank([kind, rs]) < 2);
+    rows.push(h_flex().id(`vigie-app-kind-${tab.id}-${g}`).mx(6).px(8).py(3).gap(6).items_center().rounded(6).text_size(11.5).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { tab.groups[kind] = !open; cx.notify(); })
+      .child(div().w(10).text_size(9).text_color(t.dim).child(open ? "▾" : "▸"))
+      .child(div().text_color(t.muted).font_semibold().child(kind))
+      .child(div().text_color(t.dim).child(String(rs.length)))
+      .when(bad > 0, (e) => e.child(div().text_color(t.ansi1).child(`${bad} ✗`))));
+    if (!open) return;
+    rs.forEach((r, i) => rows.push(line(`vigie-app-res-${tab.id}-${g}-${i}`, t, [
+      div().w(18).flex_none(),
+      div().w(8).h(8).rounded(4).flex_none().bg(r.health ? healthColor(t, r.health) : resourceBad(r) ? t.ansi3 : t.border),
+      div().w(300).flex_none().truncate().child(r.name),
+      r.status ? chip(t, r.status, healthColor(t, r.status)) : div().w(0),
+      div().flex_1().min_w(0).truncate().text_color(t.dim).child(r.message ?? r.health ?? ""),
+    ], (cx) => WORKLOAD_KINDS.includes(r.kind)
+      ? view.openWorkload(tab.cluster, r.kind, r.namespace ?? a.destination, r.name, cx)
+      : view.openObject(tab.cluster, r.group ?? "", r.kind, r.namespace, r.name, cx))));
+  });
+  return rows;
 }
 
 // ── workload ─────────────────────────────────────────────────────────────
@@ -313,6 +339,13 @@ export function workloadBody(view, tab, t) {
 
 const lineColor = (t, l) => (/\b(error|fatal|panic|exception|fail(ed|ure)?)\b/i.test(l) ? t.ansi1 : /\bwarn(ing)?\b/i.test(l) ? t.ansi3 : t.foreground);
 
+/** A line as indented JSON when it is JSON (a structured logger's), else as it is. */
+function readable(line) {
+  const at = line.indexOf("{");
+  if (at < 0) return line;
+  try { return (at ? line.slice(0, at) + "\n" : "") + JSON.stringify(JSON.parse(line.slice(at)), null, 2); } catch { return line; }
+}
+
 export function logsBody(view, tab, t) {
   const font = view.font(), c = view.cluster(tab.cluster), lines = tab.lines ?? [];
   const pods = [...new Set(lines.map((l) => l.pod))];
@@ -321,23 +354,56 @@ export function logsBody(view, tab, t) {
   const showPod = pods.length > 1 || lines.some((l) => l.container && l.container !== lines[0]?.container);
   // Pods of one workload differ by their last part: `api-58d5c57859-bzrc5` shows as `…bzrc5`.
   const podLabel = (p) => (pods.length > 1 && p?.includes("-") ? `…${p.split("-").pop()}` : p ?? "");
-  const list = v_virtual_list(`vigie-logs-${tab.id}`, lines.length, LOG_ROW, (i) => String(i), (range) => lines.slice(range.start, range.end).map((l, k) => {
-    const i = range.start + k;
-    return h_flex().id(`vigie-log-${tab.id}-${i}`).h(LOG_ROW).px(10).gap(10).items_center().font_family(font.font_family).text_size(Math.max(11, font.font_size - 1))
-      .hover((s) => s.bg(t.hover))
-      .when(showPod, (e) => e.child(div().w(pods.length > 1 ? 70 : 170).flex_none().truncate().text_color(podColor(l.pod)).child(l.container && pods.length <= 1 ? l.container : podLabel(l.pod))))
-      .child(div().flex_1().min_w(0).truncate().text_color(lineColor(t, l.line)).child(l.line));
-  })).size_full().track_scroll(tab.scroll).on_item_click((key, cx) => view.copy(lines[Number(key)]?.line ?? "", "the line", cx));
+  const podW = pods.length > 1 ? 70 : 170, size = Math.max(11, font.font_size - 1);
+  const label = (l) => div().w(podW).flex_none().truncate().text_color(podColor(l.pod)).child(l.container && pods.length <= 1 ? l.container : podLabel(l.pod));
+  // The picked line is kept by what it is: refreshing while following shifts the lines.
+  const same = (a, b) => Boolean(a && b) && a.ts === b.ts && a.pod === b.pod && a.line === b.line;
+  const pick = (i, cx) => { tab.sel = same(tab.sel, lines[i]) ? null : lines[i]; cx.notify(); };
+  const sel = tab.sel && lines.find((l) => same(l, tab.sel)) ? tab.sel : null;
+  const isSel = (l) => same(sel, l);
+  let list;
+  if (tab.wrap) {
+    // Wrapped: rows of their own height, the last 1000 lines.
+    const from = Math.max(0, lines.length - 1000);
+    list = div().id(`vigie-logs-${tab.id}`).size_full().overflow_y_scroll().track_scroll(tab.wrapScroll).font_family(font.font_family).text_size(size)
+      .children(lines.slice(from).map((l, k) => {
+        const i = from + k;
+        return h_flex().id(`vigie-logw-${tab.id}-${i}`).px(10).py(1).gap(10).items_start().cursor_pointer()
+          .bg(isSel(l) ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => pick(i, cx))
+          .when(showPod, (e) => e.child(label(l)))
+          .child(div().flex_1().min_w(0).text_color(lineColor(t, l.line)).child(l.line || " "));
+      }));
+  } else {
+    // One line each, scrolling sideways to the longest.
+    const longest = lines.reduce((m, l) => Math.max(m, l.line.length), 0);
+    const width = Math.min(12000, Math.round(longest * size * 0.62) + (showPod ? podW + 10 : 0) + 40);
+    list = div().id(`vigie-logs-x-${tab.id}`).size_full().overflow_x_scrollbar()
+      .child(v_flex().w_full().min_w(width).h_full()
+        .child(v_virtual_list(`vigie-logs-${tab.id}`, lines.length, LOG_ROW, (i) => String(i), (range) => lines.slice(range.start, range.end).map((l, k) => {
+          const i = range.start + k;
+          return h_flex().id(`vigie-log-${tab.id}-${i}`).h(LOG_ROW).px(10).gap(10).items_center().font_family(font.font_family).text_size(size)
+            .bg(isSel(l) ? t.selected : t.background).hover((s) => s.bg(t.hover))
+            .when(showPod, (e) => e.child(label(l)))
+            .child(div().flex_none().whitespace_nowrap().text_color(lineColor(t, l.line)).child(l.line));
+        })).size_full().track_scroll(tab.scroll).on_item_click((key, cx) => pick(Number(key), cx))));
+  }
+  const detail = sel && v_flex().id(`vigie-logsel-${tab.id}`).max_h(240).flex_none().overflow_y_scroll().border_t(1).border_color(t.border).p(10).gap(6)
+    .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
+      .child(div().flex_1().min_w(0).truncate().child([sel.pod, sel.container, sel.ts].filter(Boolean).join(" · ")))
+      .child(view.button(`vigie-logsel-copy-${tab.id}`, "Copy", (cx) => view.copy(sel.line, "the line", cx), { t }))
+      .child(view.button(`vigie-logsel-close-${tab.id}`, "✕", (cx) => { tab.sel = null; cx.notify(); }, { t })))
+    .child(v_flex().font_family(font.font_family).text_size(size).text_color(lineColor(t, sel.line)).child(copyable(`vigie-logsel-text-${tab.id}`, readable(sel.line))));
   return v_flex().size_full().min_h(0)
     .child(toolbar(t, [
       div().font_semibold().child(tab.pod ?? `${tab.wkind}/${tab.name}`),
       div().text_size(11.5).text_color(t.dim).child(tab.ns),
-      seg(`vigie-logs-src-${tab.id}`, t, c?.logs ? ["pods", "backend"] : ["pods"], tab.source, (s, cx) => { tab.source = s; view.loadLogs(tab, cx); },
+      seg(`vigie-logs-src-${tab.id}`, t, c?.logs ? ["pods", "backend"] : ["pods"], tab.source, (s, cx) => { tab.source = s; tab.sel = null; view.loadLogs(tab, cx); },
         (s) => (s === "pods" ? "Live" : `History · ${c.logs.split(" · ")[0]}`)),
-      seg(`vigie-logs-since-${tab.id}`, t, SINCE, tab.since, (s, cx) => { tab.since = s; view.loadLogs(tab, cx); }),
+      seg(`vigie-logs-since-${tab.id}`, t, SINCE, tab.since, (s, cx) => { tab.since = s; tab.sel = null; view.loadLogs(tab, cx); }),
       h_flex().h(28).w(140).px(8).items_center().rounded(6).border_1().border_color(t.border).key_context("VigieGrep")
         .child(Input.new(tab.grepInput).flex_1().h_full().text_size(12)),
     ], [
+      view.button(`vigie-logs-wrap-${tab.id}`, tab.wrap ? "Wrap ✓" : "Wrap", (cx) => { tab.wrap = !tab.wrap; view.followEnd(tab); cx.notify(); }, { t }),
       view.button(`vigie-logs-follow-${tab.id}`, tab.follow ? "● Following" : "Follow", (cx) => { tab.follow = !tab.follow; if (tab.follow) view.loadLogs(tab, cx); cx.notify(); }, { t, color: tab.follow ? t.ansi2 : undefined }),
       view.button(`vigie-logs-copy-${tab.id}`, "Copy", (cx) => view.copy(lines.map((l) => (showPod ? `${l.pod} ${l.line}` : l.line)).join("\n"), `${lines.length} lines`, cx), { t }),
       view.button(`vigie-logs-ask-${tab.id}`, "Ask agent", (cx) => view.ask(tab, cx), { t }),
@@ -346,6 +412,7 @@ export function logsBody(view, tab, t) {
     .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-logs-err-${tab.id}`, tab.error)))
     .when(!tab.error && !lines.length, (e) => e.child(dimText(t, tab.loading ? "Loading…" : "No lines.")))
     .when(lines.length > 0, (e) => e.child(div().flex_1().min_h(0).relative().child(list).child(Scrollbar.vertical(`vigie-logs-${tab.id}`).absolute().inset_0())))
+    .when(Boolean(detail), (e) => e.child(detail))
     .child(h_flex().h(26).flex_none().px(10).gap(10).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
       .child(`${lines.length} lines`).child(tab.query ? `query: ${tab.query}` : tab.source === "pods" ? `${pods.length} pod${pods.length === 1 ? "" : "s"}` : "")
       .child(div().flex_1()).child(tab.loadedAt ? `updated ${clock(tab.loadedAt / 1000)}` : ""));

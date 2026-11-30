@@ -602,6 +602,38 @@ pub struct Line {
     pub line: String,
 }
 
+/// A log line without terminal colors: real escape sequences (`ESC[2m`), and the ones a
+/// structured logger escaped into text (`\x1b[2m`, `\u001b[2m`, `\033[2m`).
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let next = ["\u{1b}[", "\\x1b[", "\\u001b[", "\\033["]
+            .iter()
+            .filter_map(|p| rest.find(p).map(|i| (i, p.len())))
+            .min_by_key(|(i, _)| *i);
+        let Some((at, len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at]);
+        let after = &rest[at + len..];
+        match after.find(|c: char| ('@'..='~').contains(&c)) {
+            Some(end)
+                if after[..end]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ';' || c == '?') =>
+            {
+                rest = &after[end + 1..]
+            }
+            _ => {
+                out.push_str(&rest[at..at + len]);
+                rest = after;
+            }
+        }
+    }
+}
+
 fn split_ts(l: &str) -> (&str, &str) {
     l.split_once(' ').unwrap_or(("", l))
 }
@@ -663,7 +695,7 @@ pub async fn logs(
                         ts: ts.into(),
                         pod: pod.clone(),
                         container: container.clone(),
-                        line: line.into(),
+                        line: strip_ansi(line),
                     });
                 }
             }
@@ -948,6 +980,26 @@ mod tests {
         assert_eq!(gib("16473316Ki"), "15.7 GiB");
         assert_eq!(gib("8Gi"), "8.0 GiB");
         assert_eq!(gib("weird"), "weird");
+    }
+
+    #[test]
+    fn strips_terminal_colors() {
+        assert_eq!(
+            strip_ansi("\u{1b}[2m2026-11-30\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m ok"),
+            "2026-11-30  INFO ok"
+        );
+        assert_eq!(
+            strip_ansi(r"at \x1b[3m/opt/src/errors.rs:95\x1b[23m"),
+            "at /opt/src/errors.rs:95"
+        );
+        assert_eq!(
+            strip_ansi(r"\u001b[1mRecord not found\u001b[22m"),
+            "Record not found"
+        );
+        assert_eq!(
+            strip_ansi("price [10m] and \\x1b alone"),
+            "price [10m] and \\x1b alone"
+        );
     }
 
     #[test]
