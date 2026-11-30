@@ -94,6 +94,9 @@ pub async fn client(c: &Cluster) -> Result<kube::Client> {
         .with_context(|| format!("cannot use context {}", c.context))?;
     cfg.connect_timeout = Some(Duration::from_secs(10));
     cfg.read_timeout = Some(Duration::from_secs(60));
+    // kube retries 503/504/429 up to 15 times; a service proxy that can't reach its pods answers
+    // 503 at once, and discovery would wait out every probe's timeout instead of moving on.
+    cfg.default_retry = false;
     Ok(kube::Client::try_from(cfg)?)
 }
 

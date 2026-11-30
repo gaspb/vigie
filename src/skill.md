@@ -26,3 +26,10 @@ Changing things: `vigie refresh <app>` (harmless: Argo CD compares with git agai
 
 Never print or copy secrets' values. `vigie add <name>` adds a cluster from the user's kubeconfig (`vigie contexts`
 lists them) and discovers what it has; `vigie discover` looks again.
+
+When `vigie ls` shows no metrics or no logs backend for a cluster, look for an address of them the user can reach
+directly before giving up: ingress hosts (`kubectl get ingress -A`), services exposed over a VPN or a mesh (NetBird,
+Tailscale: often a `-nb`/`-ts` suffix or an annotation), internal DNS names the user mentions. Then
+`vigie discover <cluster> --metrics-url <url>` (any Prometheus-compatible API) or `--logs-url <url>` (Loki or
+VictoriaLogs): vigie checks the URL answers before keeping it, and keeps it over what discovery finds. Tell the user
+which URL you set.

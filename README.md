@@ -6,8 +6,9 @@ Your Kubernetes clusters, their Argo CD apps, metrics and logs: in [herdr](https
 for your coding agents. Nothing to configure: add a cluster from your kubeconfig, vigie finds what it runs.
 
 - **Nothing to set up.** `vigie add stg` takes the kubeconfig context, then finds Argo CD, a Prometheus-compatible
-  backend (Prometheus, VictoriaMetrics, Thanos, Mimir) and Loki or VictoriaLogs by itself. No port-forward, no token:
-  they're reached through the API server with your kubeconfig's credentials.
+  backend (Prometheus, VictoriaMetrics, Thanos, Mimir) and Loki or VictoriaLogs by itself. No port-forward to run, no
+  token: they're reached through the API server with your kubeconfig's credentials (or a port-forward vigie opens
+  itself, when a NetworkPolicy keeps the API server out).
 - **What's wrong first.** Failing pods and workloads, apps not synced or healthy, recent warnings, before anything else.
   `vigie why <app>` puts Argo CD's status, the failing pods, their last log lines before the crash and the warnings
   in one answer.
@@ -44,6 +45,7 @@ vigie                        what needs a look in the cluster (same as `vigie st
 vigie contexts               your kubeconfig's contexts (✓ = added)
 vigie add <name> [--context c] [--stage stg]   add a cluster and discover what it has
 vigie discover [<name>]      look again (Argo CD, metrics, logs)
+vigie discover <name> --metrics-url <url> [--logs-url <url>]   use these instead (an ingress, a VPN address)
 vigie ls                     the clusters, and what each has
 vigie apps [--mine]          Argo CD apps, this repo's first
 vigie app <app>              resources, sync and health of each, last operation
@@ -85,7 +87,7 @@ namespaces = ["argocd"]
 [cluster.stg.metrics]
 kind = "prometheus"                              # victoriametrics, thanos, mimir
 service = "monitoring/prometheus-operated:9090"  # namespace/name:port, through the API server
-# url = "https://prometheus.internal"           # or straight to a URL
+# url = "https://prometheus.internal"           # or straight to a URL (kept over what discovery finds)
 # path = "/select/0/prometheus"                 # a prefix before /api/v1 (vmselect, Mimir)
 
 [cluster.stg.logs]
@@ -111,8 +113,10 @@ service = "logging/loki-gateway:80"
 - `stage`: guessed from the context's name (`kind-…`, `minikube`, `docker-desktop` are `local`; `prod`, `stg`, `dev`
   in the name). Sync, restart and deleting a pod happen at once on local/dev/test, after a click elsewhere, and on
   `prod` after typing the cluster's name (`--confirm <name>` in the CLI).
-- Reaching Prometheus or Loki through the API server needs `get` on `services/proxy` in their namespace. Without it,
-  set `url` instead.
+- Reaching Prometheus or Loki through the API server needs `get` on `services/proxy` in their namespace. When the API
+  server can't reach them (a NetworkPolicy that only lets pods in), vigie port-forwards to one of their pods instead,
+  which needs `create` on `pods/portforward`. Or set `url` (`vigie discover <name> --metrics-url …`).
+- Loki labelled the OpenTelemetry way (`k8s_namespace_name`, `k8s_pod_name`) is detected; see `labels` in the file.
 - Logs come from the pods themselves (live) unless you ask for history (`--history`, or **History** in the panel),
   which uses the log backend: older lines, and pods that are gone.
 

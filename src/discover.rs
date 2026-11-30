@@ -3,7 +3,7 @@
 
 use crate::config::{Argo, Endpoint};
 use crate::obs;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::Service;
 use kube::api::{Api, ListParams};
 use serde::Serialize;
@@ -35,9 +35,8 @@ fn endpoint(kind: &str, ns: &str, name: &str, port: i32, path: &str) -> Endpoint
     Endpoint {
         kind: kind.into(),
         service: Some(format!("{ns}/{name}:{port}")),
-        url: None,
         path: path.into(),
-        https: false,
+        ..Default::default()
     }
 }
 
@@ -171,17 +170,62 @@ async fn answers_promql(client: &kube::Client, ep: &Endpoint) -> Result<()> {
     obs::instant(client, ep, "vector(1)").await.map(|_| ())
 }
 
-async fn answers_logs(client: &kube::Client, ep: &Endpoint) -> Result<()> {
+/// Whether the log backend answers; for Loki, its label names too.
+async fn answers_logs(client: &kube::Client, ep: &Endpoint) -> Result<Option<[String; 2]>> {
     if ep.kind == "victorialogs" {
-        obs::get(client, ep, "/select/logsql/query?query=*&limit=1")
-            .await
-            .map(|_| ())
-    } else {
-        let text = obs::get(client, ep, "/loki/api/v1/labels").await?;
-        let v: serde_json::Value = serde_json::from_str(&text)?;
-        anyhow::ensure!(v["status"] == "success", "not a Loki answer");
-        Ok(())
+        obs::get(client, ep, "/select/logsql/query?query=*&limit=1").await?;
+        return Ok(None);
     }
+    let text = obs::get(client, ep, "/loki/api/v1/labels").await?;
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    anyhow::ensure!(v["status"] == "success", "not a Loki answer");
+    let names: Vec<&str> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .collect();
+    Ok(loki_labels(&names))
+}
+
+/// Loki's namespace and pod labels when they aren't `namespace` and `pod`.
+fn loki_labels(names: &[&str]) -> Option<[String; 2]> {
+    let has = |n| names.contains(&n);
+    (!has("namespace") && has("k8s_namespace_name") && has("k8s_pod_name"))
+        .then(|| ["k8s_namespace_name".into(), "k8s_pod_name".into()])
+}
+
+/// A metrics URL set by hand, if it answers PromQL.
+pub async fn metrics_url(client: &kube::Client, url: &str) -> Result<Endpoint> {
+    let ep = Endpoint {
+        kind: "prometheus".into(),
+        url: Some(url.into()),
+        ..Default::default()
+    };
+    answers_promql(client, &ep)
+        .await
+        .with_context(|| format!("{url} doesn't answer PromQL"))?;
+    Ok(ep)
+}
+
+/// A logs URL set by hand: Loki or VictoriaLogs, whichever answers.
+pub async fn logs_url(client: &kube::Client, url: &str) -> Result<Endpoint> {
+    let mut errors = vec![];
+    for kind in ["loki", "victorialogs"] {
+        let ep = Endpoint {
+            kind: kind.into(),
+            url: Some(url.into()),
+            ..Default::default()
+        };
+        match answers_logs(client, &ep).await {
+            Ok(labels) => return Ok(Endpoint { labels, ..ep }),
+            Err(e) => errors.push(format!("{kind}: {e:#}")),
+        }
+    }
+    anyhow::bail!(
+        "{url} answers neither as Loki nor as VictoriaLogs ({})",
+        errors.join("; ")
+    )
 }
 
 /// The namespaces holding Argo CD Applications, if the CRD is there and readable.
@@ -220,7 +264,7 @@ async fn argocd(client: &kube::Client, notes: &mut Vec<String>) -> Option<Argo> 
 const PROBE: Duration = Duration::from_secs(8);
 
 /// The first candidate (by preference) that answers, probing them all at once, each for at most
-/// PROBE; and why the others didn't.
+/// PROBE (the probe gives the endpoint to keep); and why the others didn't.
 async fn first_answering<F, Fut>(
     candidates: Vec<Candidate>,
     what: &str,
@@ -228,7 +272,7 @@ async fn first_answering<F, Fut>(
 ) -> (Option<Endpoint>, Vec<String>)
 where
     F: Fn(Endpoint) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    Fut: std::future::Future<Output = Result<Endpoint>>,
 {
     let checks = candidates.into_iter().map(|c| {
         let p = probe(c.ep.clone());
@@ -244,8 +288,8 @@ where
     let mut notes = vec![];
     for (ep, r) in futures::future::join_all(checks).await {
         match r {
-            Ok(()) if found.is_none() => found = Some(ep),
-            Ok(()) => {}
+            Ok(ep) if found.is_none() => found = Some(ep),
+            Ok(_) => {}
             Err(e) => notes.push(format!("{what}: {} doesn't answer: {e}", ep.describe())),
         }
     }
@@ -286,10 +330,11 @@ pub async fn discover_with(client: &kube::Client, progress: bool) -> Result<Foun
         }
     };
     let metrics = first_answering(metrics_candidates(&services), "metrics", |ep| async move {
-        answers_promql(client, &ep).await
+        answers_promql(client, &ep).await.map(|()| ep)
     });
     let logs = first_answering(log_candidates(&services), "logs", |ep| async move {
-        answers_logs(client, &ep).await
+        let labels = answers_logs(client, &ep).await?;
+        Ok(Endpoint { labels, ..ep })
     });
     let (argocd, (metrics, metric_notes), (logs, log_notes)) = tokio::join!(argo, metrics, logs);
     step("done");
@@ -334,6 +379,16 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn lokis_label_names() {
+        assert_eq!(loki_labels(&["namespace", "pod", "k8s_pod_name"]), None);
+        assert_eq!(
+            loki_labels(&["k8s_namespace_name", "k8s_pod_name", "service_name"]),
+            Some(["k8s_namespace_name".into(), "k8s_pod_name".into()])
+        );
+        assert_eq!(loki_labels(&["job"]), None);
     }
 
     #[test]

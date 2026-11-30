@@ -3,6 +3,7 @@ mod argo;
 mod config;
 mod dashboards;
 mod discover;
+mod forward;
 mod kube;
 mod obs;
 mod panel;
@@ -55,7 +56,15 @@ enum Cmd {
     /// Remove a cluster.
     Rm { name: String },
     /// Look again for Argo CD, metrics and logs in a cluster.
-    Discover { name: Option<String> },
+    Discover {
+        name: Option<String>,
+        /// A Prometheus-compatible URL to use for metrics (an ingress, a VPN address…). Checked, then kept over what discovery finds.
+        #[arg(long)]
+        metrics_url: Option<String>,
+        /// A Loki or VictoriaLogs URL to use for logs. Checked, then kept over what discovery finds.
+        #[arg(long)]
+        logs_url: Option<String>,
+    },
     /// The clusters you added, and what they have.
     Ls,
     /// What needs a look: problem pods and workloads, recent warnings, apps not synced or healthy.
@@ -438,8 +447,18 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             println!("removed {name}");
             Ok(())
         }
-        Cmd::Discover { name } => {
+        Cmd::Discover {
+            name,
+            metrics_url,
+            logs_url,
+        } => {
             let (name, mut c, client) = client(name.as_deref().or(cluster)).await?;
+            if let Some(url) = metrics_url {
+                c.metrics = Some(discover::metrics_url(&client, &url).await?);
+            }
+            if let Some(url) = logs_url {
+                c.logs = Some(discover::logs_url(&client, &url).await?);
+            }
             let found = discover::discover(&client).await?;
             serve::apply(&mut c, &found);
             let mut cfg = config::load()?;

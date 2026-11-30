@@ -241,11 +241,17 @@ pub async fn add(
 
 pub fn apply(c: &mut Cluster, f: &discover::Found) {
     c.argocd = f.argocd.clone();
-    c.metrics = f
+    // A URL was set by hand (`vigie discover --metrics-url`): it stays over what discovery finds.
+    c.metrics = c
         .metrics
-        .clone()
-        .or(c.metrics.take().filter(|m| m.url.is_some()));
-    c.logs = f.logs.clone().or(c.logs.take().filter(|m| m.url.is_some()));
+        .take()
+        .filter(|m| m.url.is_some())
+        .or_else(|| f.metrics.clone());
+    c.logs = c
+        .logs
+        .take()
+        .filter(|m| m.url.is_some())
+        .or_else(|| f.logs.clone());
     c.discovered = Some(k::now() as u64);
 }
 
