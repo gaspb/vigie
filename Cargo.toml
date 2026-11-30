@@ -1,6 +1,6 @@
 [package]
 name = "vigie"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Your Kubernetes clusters, Argo CD apps, metrics and logs: a herdr panel for you, a CLI for your agents"
 keywords = ["kubernetes", "argocd", "prometheus", "loki", "cli"]
