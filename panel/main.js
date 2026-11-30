@@ -2,15 +2,18 @@
 // workloads on the left; what needs a look, apps, workloads, logs and metrics on the right.
 // Open it as a tab: tab.new {mod: "vigie", name: "Clusters"}.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
 import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
+import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
 import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
+// Views that open in place of the one shown (a breadcrumb leads back); the others get a tab.
+const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard"];
 const SEP = "\u0001";
 const enc = encodeURIComponent;
 
@@ -191,6 +194,126 @@ export default class Vigie extends View {
     return tab;
   }
 
+  /**
+   * Opens a view in place of the one shown (which goes into its trail, for the breadcrumb), or
+   * in a tab of its own on Ctrl/Cmd/Shift+click, or when the tab shown isn't for browsing.
+   * Null when it's already what's shown, or another tab has it and a new tab was asked for.
+   */
+  show(spec, same, cx) {
+    const cur = this.activeTab(), fresh = this.newTabWanted();
+    if (cur && same(cur)) return null;
+    if (fresh || !cur || !BROWSE.includes(cur.kind)) return this.existing(same, cx) ? null : this.addTab(spec, cx);
+    const trail = [...(cur.trail ?? []), this.snapshot(cur)].slice(-12);
+    const id = cur.id;
+    Object.keys(cur).forEach((k) => delete cur[k]);
+    Object.assign(cur, spec, { id, trail });
+    cx.notify();
+    return cur;
+  }
+
+  snapshot(tab) {
+    const { trail, ask, confirming, ...rest } = tab;
+    return rest;
+  }
+
+  /** Back to the trail's `index`-th view. */
+  back(tab, index, cx) {
+    const target = tab.trail?.[index];
+    if (!target) return;
+    const trail = tab.trail.slice(0, index), id = tab.id;
+    Object.keys(tab).forEach((k) => delete tab[k]);
+    Object.assign(tab, target, { id, trail });
+    if (tab.kind === "app") this.loadApp(tab, cx, true);
+    else if (tab.kind === "workload") this.loadWorkload(tab, cx);
+    else if (tab.kind === "logs") this.loadLogs(tab, cx, true);
+    else if (tab.kind === "overview") this.loadOverview(tab.cluster, cx, true);
+    cx.notify();
+  }
+
+  /** What reopens a tab's view (for pins), or null for views that can't be pinned. */
+  viewSpec(tab) {
+    const pick = (keys) => Object.fromEntries(keys.filter((k) => tab[k] !== undefined && tab[k] !== null).map((k) => [k, tab[k]]));
+    const base = { kind: tab.kind, cluster: tab.cluster, title: tab.title };
+    switch (tab.kind) {
+      case "overview": case "dashboards": return base;
+      case "app": return { ...base, ...pick(["ns", "name"]) };
+      case "workload": return { ...base, ...pick(["wkind", "ns", "name", "range"]) };
+      case "logs": return { ...base, ...pick(["wkind", "ns", "name", "pod", "source", "since"]), grep: tab.grepInput?.value() || undefined };
+      case "object": return { ...base, ...pick(["okind", "ns", "name", "group"]) };
+      case "dashboard": return { ...base, ...pick(["dash", "ctx", "range"]) };
+      case "query": {
+        const query = tab.inputState?.value() ?? "";
+        return { ...base, ...pick(["lang", "range"]), query, title: query ? (query.length > 40 ? `${query.slice(0, 40)}…` : query) : tab.title };
+      }
+      default: return null;
+    }
+  }
+
+  viewKey(spec) {
+    const { title, ...rest } = spec;
+    return JSON.stringify(rest);
+  }
+
+  isPinned(tab) {
+    const spec = this.viewSpec(tab);
+    return Boolean(spec?.cluster) && prefs(spec.cluster).views.some((v) => v.key === this.viewKey(spec));
+  }
+
+  togglePin(tab, cx) {
+    const spec = this.viewSpec(tab);
+    if (!spec?.cluster) return;
+    const pinned = this.isPinned(tab);
+    toggleView(spec.cluster, { key: this.viewKey(spec), title: spec.title, spec });
+    this.flash(pinned ? `Unpinned ${spec.title}` : `Pinned ${spec.title} to the sidebar`, cx);
+  }
+
+  /** Reopens a pinned view as it was. */
+  openView(spec, cx) {
+    const c = spec.cluster;
+    if (!this.state(c).open) this.toggleCluster(c, cx);
+    switch (spec.kind) {
+      case "overview": this.openOverview(c, cx); break;
+      case "dashboards": this.openDashboards(c, cx); break;
+      case "app": this.openApp(c, spec.ns, spec.name, cx); break;
+      case "workload": this.openWorkload(c, spec.wkind, spec.ns, spec.name, cx); break;
+      case "object": this.openObject(c, spec.group ?? "", spec.okind, spec.ns, spec.name, cx); break;
+      case "dashboard": this.openDashboard(c, { id: spec.dash, title: spec.title }, spec.ctx ?? null, cx); break;
+      case "query": this.openQuery(c, spec.lang, cx, spec.query); break;
+      case "logs": {
+        this.openLogs(c, spec.wkind, spec.ns, spec.name, spec.pod ?? null, cx);
+        const tab = this.activeTab();
+        if (tab?.kind === "logs") {
+          Object.assign(tab, { source: spec.source ?? "pods", since: spec.since ?? "15m" });
+          if (spec.grep) tab.grepInput.set_value(spec.grep);
+          this.loadLogs(tab, cx);
+        }
+        break;
+      }
+    }
+  }
+
+  /** Whether the press that led here held Ctrl, Cmd or Shift (read once). */
+  newTabWanted() {
+    const m = this.mods;
+    this.mods = null;
+    return Boolean(m && (m.platform || m.control || m.shift));
+  }
+
+  breadcrumb(tab, t) {
+    const pinned = this.isPinned(tab);
+    const pin = div().id(`vigie-pin-${tab.id}`).flex_none().px(6).rounded(4).cursor_pointer().text_color(pinned ? t.accent : t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(pinned ? "Unpin from the sidebar" : "Pin to the sidebar")
+      .on_click((_e, cx) => this.togglePin(tab, cx)).child(pinned ? "Pinned ✓" : "Pin");
+    const link = (i, label) => div().id(`vigie-crumb-${tab.id}-${i}`).px(4).rounded(4).truncate().cursor_pointer().text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.back(tab, i, cx)).child(label);
+    return h_flex().h(28).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border).text_size(11.5).overflow_x_scroll()
+      .children((tab.trail ?? []).flatMap((x, i) => [link(i, x.title), div().text_color(t.dim).child("›")]))
+      .child(div().px(4).text_color(t.foreground).truncate().child(tab.title))
+      .child(div().flex_1())
+      .when(Boolean(tab.trail?.length), (e) => e.child(div().text_size(10.5).text_color(t.dim).flex_none().child("Esc back")))
+      .child(pin);
+  }
+
   /** The tab matching `same`, brought forward; or null. */
   existing(same, cx) {
     const t = this.tabs.find(same);
@@ -202,7 +325,7 @@ export default class Vigie extends View {
     const i = this.tabs.findIndex((x) => x.id === id);
     if (i < 0) return;
     const [tab] = this.tabs.splice(i, 1);
-    for (const r of [tab.grepInput, tab.inputState, tab.scroll]) r?.release?.();
+    for (const x of [tab, ...(tab.trail ?? [])]) for (const r of [x.grepInput, x.inputState, x.scroll, x.wrapScroll]) r?.release?.();
     if (this.active === id) this.active = this.tabs[Math.min(i, this.tabs.length - 1)]?.id ?? null;
     cx.notify();
   }
@@ -226,14 +349,13 @@ export default class Vigie extends View {
   }
 
   openOverview(name, cx) {
-    if (this.existing((x) => x.kind === "overview" && x.cluster === name, cx)) return;
-    this.addTab({ kind: "overview", cluster: name, title: name }, cx);
+    if (!this.show({ kind: "overview", cluster: name, title: name }, (x) => x.kind === "overview" && x.cluster === name, cx)) return;
     if (!this.state(name).overview) this.loadOverview(name, cx);
   }
 
   openApp(cluster, ns, name, cx) {
-    if (this.existing((x) => x.kind === "app" && x.cluster === cluster && x.ns === ns && x.name === name, cx)) return;
-    const tab = this.addTab({ kind: "app", cluster, ns, name, title: name, detail: null, metrics: {} }, cx);
+    const tab = this.show({ kind: "app", cluster, ns, name, title: name, detail: null, metrics: {} }, (x) => x.kind === "app" && x.cluster === cluster && x.ns === ns && x.name === name, cx);
+    if (!tab) return;
     this.loadApp(tab, cx);
   }
 
@@ -267,8 +389,9 @@ export default class Vigie extends View {
   }
 
   openWorkload(cluster, kind, ns, name, cx) {
-    if (this.existing((x) => x.kind === "workload" && x.cluster === cluster && x.wkind === kind && x.ns === ns && x.name === name, cx)) return;
-    const tab = this.addTab({ kind: "workload", cluster, wkind: kind, ns, name, title: name, detail: null, metrics: null, charts: [], range: "1h" }, cx);
+    const tab = this.show({ kind: "workload", cluster, wkind: kind, ns, name, title: name, detail: null, metrics: null, charts: [], range: "1h" },
+      (x) => x.kind === "workload" && x.cluster === cluster && x.wkind === kind && x.ns === ns && x.name === name, cx);
+    if (!tab) return;
     this.loadWorkload(tab, cx, true);
     this.loadDashboards(cluster, cx);
   }
@@ -327,9 +450,11 @@ export default class Vigie extends View {
 
   openLogs(cluster, kind, ns, name, pod, cx) {
     const same = (x) => x.kind === "logs" && x.cluster === cluster && x.wkind === kind && x.ns === ns && x.name === name && (x.pod ?? null) === (pod ?? null);
-    if (this.existing(same, cx)) return;
-    const tab = this.addTab({ kind: "logs", cluster, wkind: kind, ns, name, pod, title: `logs · ${pod ?? name}`, source: "pods", since: "15m", follow: true, lines: null }, cx);
+    const tab = this.show({ kind: "logs", cluster, wkind: kind, ns, name, pod, title: `logs · ${pod ?? name}`, source: "pods", since: "15m", follow: true, lines: null }, same, cx);
+    if (!tab) return;
     tab.scroll = VirtualListScrollHandle.new();
+    tab.wrapScroll = ScrollHandle.new();
+    tab.wrap = true;
     tab.grepInput = InputState.new({ placeholder: "Only lines with…" });
     tab.grepInput.on("submit", (_e, cx) => this.loadLogs(tab, cx));
     this.loadLogs(tab, cx);
@@ -345,13 +470,21 @@ export default class Vigie extends View {
     cx.spawn(async (cx) => {
       try {
         const out = await call("GET", path);
-        const atEnd = !tab.lines || tab.follow;
+        const atEnd = !tab.lines || (tab.follow && !tab.sel);
         tab.lines = out.lines; tab.query = out.query ?? null; tab.error = null; tab.loadedAt = Date.now();
-        if (atEnd && tab.lines.length) tab.scroll.scroll_to_item(tab.lines.length - 1);
+        if (atEnd && tab.lines.length) this.followEnd(tab);
       } catch (e) { if (!quiet || !tab.lines) tab.error = String(e.message ?? e); }
       finally { tab.loading = false; cx.notify(); }
     });
     cx.notify();
+  }
+
+  /** Shows the last line, in whichever list the logs are in. */
+  followEnd(tab) {
+    const n = tab.lines?.length ?? 0;
+    if (!n) return;
+    if (tab.wrap) tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
+    else tab.scroll.scroll_to_bottom();
   }
 
   openQuery(cluster, lang, cx, query) {
@@ -377,8 +510,9 @@ export default class Vigie extends View {
   }
 
   openObject(cluster, group, kind, ns, name, cx) {
-    if (this.existing((x) => x.kind === "object" && x.cluster === cluster && x.okind === kind && x.ns === ns && x.name === name, cx)) return;
-    const tab = this.addTab({ kind: "object", cluster, okind: kind, ns, name, title: `${kind}/${name}`, object: null }, cx);
+    const tab = this.show({ kind: "object", cluster, okind: kind, ns, name, title: `${kind}/${name}`, object: null },
+      (x) => x.kind === "object" && x.cluster === cluster && x.okind === kind && x.ns === ns && x.name === name, cx);
+    if (!tab) return;
     cx.spawn(async (cx) => {
       try { tab.object = await call("GET", `/clusters/${enc(cluster)}/object?group=${enc(group)}&kind=${enc(kind)}&name=${enc(name)}${ns ? `&ns=${enc(ns)}` : ""}`); }
       catch (e) { tab.error = String(e.message ?? e); }
@@ -399,17 +533,16 @@ export default class Vigie extends View {
   }
 
   openDashboards(cluster, cx) {
-    if (this.existing((x) => x.kind === "dashboards" && x.cluster === cluster, cx)) return;
-    this.addTab({ kind: "dashboards", cluster, title: `dashboards · ${cluster}` }, cx);
+    if (!this.show({ kind: "dashboards", cluster, title: `dashboards · ${cluster}` }, (x) => x.kind === "dashboards" && x.cluster === cluster, cx)) return;
     this.loadDashboards(cluster, cx);
   }
 
   /** A dashboard with its variables filled for `ctx` ({namespace, kind, name}), or for everything. */
   openDashboard(cluster, d, ctx, cx) {
     const same = (x) => x.kind === "dashboard" && x.cluster === cluster && x.dash === d.id && JSON.stringify(x.ctx) === JSON.stringify(ctx);
-    if (this.existing(same, cx)) return;
     const short = d.title.split(" / ").pop();
-    const tab = this.addTab({ kind: "dashboard", cluster, dash: d.id, ctx, title: ctx?.name ? `${short} · ${ctx.name}` : short, range: "1h", data: null }, cx);
+    const tab = this.show({ kind: "dashboard", cluster, dash: d.id, ctx, title: ctx?.name ? `${short} · ${ctx.name}` : short, range: "1h", data: null }, same, cx);
+    if (!tab) return;
     this.loadDashboard(tab, cx);
   }
 
@@ -574,41 +707,108 @@ export default class Vigie extends View {
 
   // ── tree ──────────────────────────────────────────────────────────────
 
+  /**
+   * The tree: each cluster, its overview, pinned items, this repo's apps, then Argo CD apps and
+   * namespaces. A long section starts closed and still shows what needs a look; hidden items
+   * stay out unless asked for. Filtering searches everything.
+   */
   treeRows() {
     const out = [], f = this.filter, has = (s) => !f || String(s).toLowerCase().includes(f);
+    const COLLAPSE_OVER = 8;
     for (const c of this.clusters ?? []) {
       const s = this.state(c.name);
       out.push({ key: `c${SEP}${c.name}`, depth: 0, type: "cluster", c, s });
       if (!s.open) continue;
       if (s.error && !s.overview) { out.push({ key: `e${SEP}${c.name}`, depth: 1, type: "error", text: s.error }); continue; }
       if (!s.overview) { out.push({ key: `l${SEP}${c.name}`, depth: 1, type: "note", text: "Loading…" }); continue; }
-      const o = s.overview;
-      const problems = (o.problem_workloads?.length ?? 0) + (o.apps ?? []).filter((a) => a.health !== "Healthy" || a.sync !== "Synced").length;
+      const o = s.overview, p = prefs(c.name);
+      const appId = (a) => `app:${a.namespace}/${a.name}`, nsId = (n) => `ns:${n.name}`;
+      const appBad = (a) => a.health !== "Healthy" || a.sync !== "Synced";
+      const problems = (o.problem_workloads?.length ?? 0) + (o.apps ?? []).filter(appBad).length;
       if (!f) out.push({ key: `o${SEP}${c.name}`, depth: 1, type: "overview", problems });
-      const apps = (o.apps ?? []).filter((a) => has(a.name));
-      const ours = apps.filter((a) => a.ours), others = apps.filter((a) => !a.ours);
-      if (ours.length) out.push({ key: `h${SEP}${c.name}${SEP}ours`, depth: 1, type: "section", text: this.repo ? `${this.repo.name} · this repo` : "This repo" });
-      for (const a of ours) out.push({ key: `a${SEP}${c.name}${SEP}${a.namespace}${SEP}${a.name}`, depth: 1, type: "app", a });
-      if (others.length) out.push({ key: `h${SEP}${c.name}${SEP}apps`, depth: 1, type: "section", text: `Argo CD apps · ${others.length}` });
-      for (const a of others) out.push({ key: `a${SEP}${c.name}${SEP}${a.namespace}${SEP}${a.name}`, depth: 1, type: "app", a });
-      const nss = (o.namespaces ?? []).filter((n) => has(n.name) || (f && (s.workloads[n.name]?.list ?? []).some((w) => has(w.name))));
-      if (nss.length) out.push({ key: `h${SEP}${c.name}${SEP}ns`, depth: 1, type: "section", text: `Namespaces · ${nss.length}` });
-      for (const n of nss) {
+      const appRow = (a) => ({ key: `a${SEP}${c.name}${SEP}${a.namespace}${SEP}${a.name}`, depth: 1, type: "app", a, pinned: p.pins.includes(appId(a)) });
+      const nsRows = (n) => {
         const open = s.nsOpen.has(n.name) || Boolean(f);
-        out.push({ key: `n${SEP}${c.name}${SEP}${n.name}`, depth: 1, type: "ns", n, open });
-        if (!open) continue;
+        const rows = [{ key: `n${SEP}${c.name}${SEP}${n.name}`, depth: 1, type: "ns", n, open, pinned: p.pins.includes(nsId(n)) }];
+        if (!open) return rows;
         const w = s.workloads[n.name];
-        if (!w?.list) { out.push({ key: `l${SEP}${c.name}${SEP}${n.name}`, depth: 2, type: w?.error ? "error" : "note", text: w?.error ?? "Loading…" }); continue; }
-        for (const x of w.list.filter((x) => has(x.name) || has(n.name))) out.push({ key: `w${SEP}${c.name}${SEP}${x.kind}${SEP}${x.namespace}${SEP}${x.name}`, depth: 2, type: "workload", w: x });
+        if (!w?.list) return [...rows, { key: `l${SEP}${c.name}${SEP}${n.name}`, depth: 2, type: w?.error ? "error" : "note", text: w?.error ?? "Loading…" }];
+        return [...rows, ...w.list.filter((x) => has(x.name) || has(n.name)).map((x) => ({ key: `w${SEP}${c.name}${SEP}${x.kind}${SEP}${x.namespace}${SEP}${x.name}`, depth: 2, type: "workload", w: x }))];
+      };
+      const apps = (o.apps ?? []).filter((a) => has(a.name));
+      const nss = (o.namespaces ?? []).filter((n) => has(n.name) || (f && (s.workloads[n.name]?.list ?? []).some((w) => has(w.name))));
+
+      // Pinned: views, apps, namespaces and workloads you keep at hand.
+      if (!f && (p.pins.length || p.views.length)) {
+        const pinnedApps = apps.filter((a) => p.pins.includes(appId(a)));
+        const pinnedNs = nss.filter((n) => p.pins.includes(nsId(n)));
+        const pinnedW = p.pins.filter((x) => x.startsWith("w:")).map((x) => x.slice(2).split("/"));
+        if (pinnedApps.length + pinnedNs.length + pinnedW.length + p.views.length) {
+          out.push({ key: `h${SEP}${c.name}${SEP}pins`, depth: 1, type: "section", text: "Pinned" });
+          p.views.forEach((v, i) => out.push({ key: `v${SEP}${c.name}${SEP}${i}`, depth: 1, type: "view", v }));
+          out.push(...pinnedApps.map(appRow));
+          for (const [kind, ns, name] of pinnedW) out.push({ key: `w${SEP}${c.name}${SEP}${kind}${SEP}${ns}${SEP}${name}`, depth: 1, type: "workload", pinned: true, w: (s.workloads[ns]?.list ?? []).find((x) => x.kind === kind && x.name === name) ?? { kind, namespace: ns, name, problems: [], ready: "?", desired: "?" } });
+          for (const n of pinnedNs) out.push(...nsRows(n));
+        }
       }
+      const shown = (id) => f || !p.pins.includes(id);
+      const ours = apps.filter((a) => a.ours && shown(appId(a)));
+      if (ours.length) {
+        out.push({ key: `h${SEP}${c.name}${SEP}ours`, depth: 1, type: "section", text: this.repo ? `${this.repo.name} · this repo` : "This repo" });
+        out.push(...ours.map(appRow));
+      }
+
+      // A section: everything when open; when closed, what needs a look and how many more.
+      const section = (id, label, items, bad, rows, noun) => {
+        const hidden = f ? [] : items.filter((x) => p.hidden.includes(x.id));
+        const visible = f ? items : items.filter((x) => !p.hidden.includes(x.id));
+        if (!visible.length && !hidden.length) return;
+        const open = Boolean(f) || (p.sections[id] ?? visible.length <= COLLAPSE_OVER);
+        out.push({ key: `h${SEP}${c.name}${SEP}${id}`, depth: 1, type: "section", text: `${label} · ${visible.length}`, toggle: !f, open });
+        const show = open ? visible : visible.filter((x) => bad(x.item));
+        for (const x of show) out.push(...rows(x.item));
+        const rest = visible.length - show.length;
+        if (rest > 0) out.push({ key: `m${SEP}${c.name}${SEP}${id}`, depth: 1, type: "more", text: show.length ? `${rest} more, all fine` : `${rest} ${noun}, all fine` });
+        if (hidden.length && (open || p.sections[`${id}:hidden`])) {
+          const showHidden = Boolean(p.sections[`${id}:hidden`]);
+          out.push({ key: `x${SEP}${c.name}${SEP}${id}`, depth: 1, type: "more", text: showHidden ? `hide the ${hidden.length} hidden again` : `${hidden.length} hidden` });
+          if (showHidden) for (const x of hidden) out.push(...rows(x.item).map((r) => ({ ...r, hiddenItem: true })));
+        }
+      };
+      section("apps", "Argo CD apps", apps.filter((a) => !a.ours && shown(appId(a))).map((a) => ({ id: appId(a), item: a })), appBad, (a) => [appRow(a)], "apps");
+      section("ns", "Namespaces", nss.filter((n) => shown(nsId(n))).map((n) => ({ id: nsId(n), item: n })), (n) => n.problems > 0, nsRows, "namespaces");
     }
     return out;
   }
 
+  /** Right-click items shared by apps, namespaces and workloads: pin, hide. */
+  keepItems(cluster, id) {
+    const p = prefs(cluster);
+    return [
+      "-",
+      { label: p.pins.includes(id) ? "Unpin" : "Pin to the top", run: (cx) => { toggleIn(cluster, "pins", id); cx.notify(); } },
+      !id.startsWith("w:") && { label: p.hidden.includes(id) ? "Show again" : "Hide", run: (cx) => { toggleIn(cluster, "hidden", id); cx.notify(); } },
+    ];
+  }
+
   clickTree(key, cx) {
     const [type, name, a, b, d] = key.split(SEP);
+    if (["h", "m", "x"].includes(type)) { this.treeSel = key; this.treeHandle.focus(); }
+    if (type === "h" || type === "m") {
+      const row = this.treeRows().find((r) => r.key === key.replace(/^m/, "h"));
+      if (row?.toggle || type === "m") setSection(name, a, type === "m" ? true : !row.open);
+      cx.notify();
+      return;
+    }
+    if (type === "v") {
+      const v = prefs(name).views[Number(a)];
+      this.treeSel = key; this.treeHandle.focus();
+      if (v) this.openView(v.spec, cx);
+      return;
+    }
+    if (type === "x") { const p = prefs(name); setSection(name, `${a}:hidden`, !p.sections[`${a}:hidden`]); cx.notify(); return; }
     if (type === "e") { this.copy(this.state(name).error ?? "", "the error", cx); return; }
-    if (["c", "o", "a", "n", "w"].includes(type)) { this.treeSel = key; this.treeHandle.focus(); }
+    if (["c", "o", "a", "n", "w", "h", "m", "x", "v"].includes(type)) { this.treeSel = key; this.treeHandle.focus(); }
     if (type === "c") this.toggleCluster(name, cx);
     else if (type === "o") this.openOverview(name, cx);
     else if (type === "a") this.openApp(name, a, b, cx);
@@ -641,6 +841,7 @@ export default class Vigie extends View {
         { label: "Why?", run: (cx) => { this.openApp(name, a, b, cx); const t = this.activeTab(); if (t) this.loadWhy(t, cx); } },
         { label: "Copy name", run: (cx) => this.copy(b, "the name", cx) },
         { label: "Copy `vigie why` for an agent", run: (cx) => this.copy(`vigie -c ${name} why ${b}`, "the command", cx) },
+        ...this.keepItems(name, `app:${a}/${b}`),
       ];
     }
     if (type === "w") {
@@ -649,14 +850,19 @@ export default class Vigie extends View {
         { label: "Logs", run: (cx) => this.openLogs(name, a, b, d, null, cx) },
         { label: "Copy name", run: (cx) => this.copy(d, "the name", cx) },
         { label: "Copy `vigie why` for an agent", run: (cx) => this.copy(`vigie -c ${name} why ${shortKind(a)}/${d} -n ${b}`, "the command", cx) },
+        ...this.keepItems(name, `w:${a}/${b}/${d}`),
       ];
     }
-    if (type === "n") return [{ label: "Copy name", run: (cx) => this.copy(a, "the name", cx) }];
+    if (type === "n") return [{ label: "Copy name", run: (cx) => this.copy(a, "the name", cx) }, ...this.keepItems(name, `ns:${a}`)];
+    if (type === "v") {
+      const v = prefs(name).views[Number(a)];
+      return v ? [{ label: "Open", run: (cx) => this.openView(v.spec, cx) }, { label: "Unpin", run: (cx) => { toggleView(name, v); cx.notify(); } }] : [];
+    }
     return [];
   }
 
   treeRow(r, t) {
-    const base = h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + r.depth * 14).pr(8).gap(6).items_center().rounded(5);
+    const base = h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + r.depth * 14).pr(8).gap(6).items_center().rounded(5).when(Boolean(r.hiddenItem), (e) => e.opacity(0.55));
     const chevron = (open) => div().w(10).flex_none().text_size(9).text_color(t.dim).child(open ? "▾" : "▸");
     const sel = (el) => (this.treeSel !== r.key ? el : this.treeHandle.is_focused?.() ? el.bg(t.selected).border_1().border_color(t.accent) : el.border_1().border_color(t.border));
     if (r.type === "cluster") {
@@ -671,7 +877,21 @@ export default class Vigie extends View {
         .when(Boolean(c.discovery_error), (e) => e.child(div().id(`vigie-derr-${c.name}`).text_size(10).text_color(t.ansi1).child("discovery failed").tooltip(c.discovery_error)))
         .child(div().text_size(10).text_color(stageColor(t, c.stage)).child(c.stage));
     }
-    if (r.type === "section") return h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + r.depth * 14).items_end().pb(3).text_size(10.5).text_color(t.dim).child(r.text);
+    if (r.type === "section") {
+      return h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + r.depth * 14).pr(8).gap(4).items_end().pb(3).text_size(10.5).text_color(t.dim)
+        .when(Boolean(r.toggle), (e) => e.cursor_pointer().hover((s) => s.text_color(t.foreground)).child(div().w(10).text_size(9).child(r.open ? "▾" : "▸")))
+        .child(r.text);
+    }
+    if (r.type === "view") {
+      const glyph = { logs: "≡", dashboard: "▦", query: "∿", app: "◆", workload: "▣", overview: "◉", object: "{}", dashboards: "▦" }[r.v.spec.kind] ?? "·";
+      return sel(base).child(div().w(10).flex_none())
+        .child(div().w(12).flex_none().text_color(t.accent).child(glyph))
+        .child(div().flex_1().min_w(0).truncate().child(r.v.title));
+    }
+    if (r.type === "more") {
+      return h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + (r.depth + 1) * 14).items_center().text_size(11).text_color(t.dim).cursor_pointer()
+        .hover((s) => s.text_color(t.accent)).child(r.text);
+    }
     if (r.type === "overview") {
       const open = this.activeTab()?.kind === "overview" && this.activeTab()?.cluster === r.key.split(SEP)[1];
       return sel(base).when(open && this.treeSel !== r.key, (e) => e.bg(t.selected)).child(div().w(10).flex_none())
@@ -708,7 +928,7 @@ export default class Vigie extends View {
   treeKey(e, cx) {
     if (menuKey(this, e, cx)) return;
     const k = e.keystroke, rows = this.treeRows();
-    const pickable = rows.filter((r) => ["cluster", "overview", "app", "ns", "workload"].includes(r.type));
+    const pickable = rows.filter((r) => ["cluster", "overview", "app", "ns", "workload", "more", "view"].includes(r.type) || (r.type === "section" && r.toggle));
     if (!pickable.length) return;
     const i = pickable.findIndex((r) => r.key === this.treeSel), cur = pickable[i];
     const go = (j) => { const r = pickable[Math.max(0, Math.min(pickable.length - 1, j))]; this.treeSel = r.key; this.treeScroll.scroll_to_item(rows.indexOf(r)); };
@@ -817,15 +1037,18 @@ export default class Vigie extends View {
       .on_action("vigie_confirm_cancel", (_e, cx) => { const x = this.activeTab(); if (x) { x.confirming = null; cx.notify(); } })
       .on_action("vigie_filter_clear", (_e, cx) => { this.filterInput.set_value(""); this.filter = ""; cx.notify(); })
       .on_action("vigie_filter_down", (_e, cx) => { const first = this.treeRows().find((r) => ["app", "workload", "ns", "cluster"].includes(r.type)); if (first) { this.treeSel = first.key; this.treeHandle.focus(); cx.notify(); } })
+      .on_mouse_down("left", (e) => { this.mods = e.modifiers ?? null; })
       .on_mouse_down("right", (e) => {
         if (e.local_position && e.bounds) this.origin = { x: e.position.x - e.local_position.x, y: e.position.y - e.local_position.y, width: e.bounds.width, height: e.bounds.height };
       })
       .on_key_down((e, cx) => {
         const k = e.keystroke, cur = this.activeTab();
+        this.mods = null;
         if (menuKey(this, e, cx)) return;
         if ((k === "cmd-w" || k === "ctrl-w") && cur) this.closeTab(cur.id, cx);
         else if (/^(alt-page(up|down)|(ctrl|cmd)-shift-[[\]{}]|(ctrl|cmd)-[{}])$/.test(k)) this.cycleTab(/down|]|}/.test(k) ? 1 : -1, cx);
         else if (k === "f1") this.openHelp(cx);
+        else if (k === "escape" && cur?.trail?.length && !cur.ask && !cur.confirming) this.back(cur, cur.trail.length - 1, cx);
         else return;
         cx.stop_propagation();
       })
@@ -833,6 +1056,7 @@ export default class Vigie extends View {
         .child(resizable_panel().size(290).size_range(180, 600).child(this.sidebar(t)))
         .child(resizable_panel().child(v_flex().size_full().min_h(0)
           .child(this.tabStrip(t))
+          .when(Boolean(tab && this.viewSpec(tab)), (e) => e.child(this.breadcrumb(tab, t)))
           .child(div().flex_1().min_h(0)
             .when(!tab, (e) => e.child(this.empty(t)))
             .when(tab?.kind === "overview", (e) => e.child(overviewBody(this, tab, t)))
