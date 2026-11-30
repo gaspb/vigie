@@ -425,7 +425,7 @@ export function addBody(view, tab, t) {
       div().w(60).flex_none().text_size(11).text_color(stageColor(t, c.stage)).child(c.stage),
       div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(c.server ?? ""),
       c.added ? div().text_size(11.5).text_color(t.ansi2).child(`added as ${c.added}`)
-        : tab.adding === c.name ? div().text_size(11.5).text_color(t.dim).child("discovering…")
+        : tab.adding === c.name ? div().text_size(11.5).text_color(t.dim).child("adding…")
           : view.button(`vigie-add-btn-${tab.id}-${i}`, `Add as ${shortName(c.name)}`, (cx) => view.addCluster(tab, c, cx), { t, primary: c.current }),
     ])))))
     .when(Boolean(tab.notes?.length), (e) => e.child(section(t, "What discovery found", tab.notes.map((n) => dimText(t, n)))));

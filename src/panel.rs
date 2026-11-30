@@ -17,6 +17,7 @@ pub const PANEL: Mod = Mod {
         "chart.js",
         "ask.js",
         "views.js",
+        "alerts.js",
         "vigie.svg"
     ),
 };

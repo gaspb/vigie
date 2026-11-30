@@ -7,6 +7,7 @@ import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
+import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { overviewBody, appBody, workloadBody, logsBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
@@ -15,6 +16,7 @@ const enc = encodeURIComponent;
 
 export default class Vigie extends View {
   init(_props, cx) {
+    this.statusMode = Boolean(props()?.status);
     this.handle = cx.focus_handle();
     this.treeHandle = cx.focus_handle();
     this.menuHandle = cx.focus_handle();
@@ -40,6 +42,13 @@ export default class Vigie extends View {
         { keystroke: "down", action: "vigie_filter_down", context: "VigieFilter > Input" },
       ]);
     } catch (e) { this.keysError = String(e); }
+    cx.timer.after(3000, (cx) => checkAlerts(this, cx));
+    cx.timer.every(60000, (cx) => checkAlerts(this, cx));
+    // In the status bar: only the alerts, compact.
+    if (this.statusMode) return;
+    this.wanted = props()?.open ?? null;
+    if (props()?.tab === "alerts") this.openAlerts(cx);
+    cx.spawn(async (cx) => { try { this.statusInLayout = await statusInLayout(); } catch {} cx.notify(); });
     this.load(cx);
     cx.timer.every(15000, (cx) => this.load(cx, true));
     cx.timer.every(10000, (cx) => this.refreshActive(cx));
@@ -87,7 +96,11 @@ export default class Vigie extends View {
         const first = this.clusters === null;
         this.clusters = out.clusters; this.repo = out.repo; this.file = out.file; this.update = out.update; this.error = null;
         if (first) this.firstOpen(cx);
-        for (const c of this.clusters) if (this.state(c.name).open) this.loadOverview(c.name, cx, true);
+        for (const c of this.clusters) if (this.state(c.name).open && !c.discovering) this.loadOverview(c.name, cx, true);
+        const add = this.tabs.find((x) => x.kind === "add" && x.watching);
+        const watched = add && this.cluster(add.watching);
+        if (watched && !watched.discovering) { add.notes = watched.discovery_error ? [watched.discovery_error] : watched.notes ?? []; add.watching = null; }
+        if (this.clusters.some((c) => c.discovering)) cx.timer.after(3000, (cx) => this.load(cx, true));
       } catch (e) {
         if (!quiet || !this.clusters) this.error = missing(e) ? `vigie is not installed. ${INSTALL}` : String(e.message ?? e);
       } finally { this.loading = false; cx.notify(); }
@@ -96,6 +109,8 @@ export default class Vigie extends View {
 
   /** The first time: the only cluster (or the default one) opens; with none, adding one does. */
   firstOpen(cx) {
+    if (this.wanted && this.cluster(this.wanted.cluster)) { this.openTarget(this.wanted, cx); this.wanted = null; return; }
+    if (this.tabs.some((x) => x.kind === "alerts")) return;
     if (!this.clusters.length) { this.openAdd(cx); return; }
     const pick = this.clusters.length === 1 ? this.clusters[0] : null;
     if (pick) { this.toggleCluster(pick.name, cx); this.openOverview(pick.name, cx); }
@@ -410,6 +425,21 @@ export default class Vigie extends View {
     cx.notify();
   }
 
+  /** What an alert points at: an app, a workload, or the cluster for a Prometheus alert. */
+  openTarget(x, cx) {
+    const s = this.state(x.cluster);
+    if (!s.open) this.toggleCluster(x.cluster, cx);
+    if (x.kind === "app") this.openApp(x.cluster, x.ns, x.name, cx);
+    else if (x.kind === "workload") this.openWorkload(x.cluster, x.wkind, x.ns, x.name, cx);
+    else this.openOverview(x.cluster, cx);
+  }
+
+  openAlerts(cx) {
+    if (this.existing((x) => x.kind === "alerts", cx)) return;
+    this.addTab({ kind: "alerts", title: "Alerts" }, cx);
+    if (!this.alerts) checkAlerts(this, cx);
+  }
+
   openAdd(cx) {
     if (this.existing((x) => x.kind === "add", cx)) return;
     this.loadContexts(this.addTab({ kind: "add", title: "Add a cluster", contexts: null }, cx), cx);
@@ -428,9 +458,9 @@ export default class Vigie extends View {
     tab.adding = ctx.name;
     cx.spawn(async (cx) => {
       try {
-        const out = await call("POST", "/clusters", { name, context: ctx.name, stage: ctx.stage });
-        tab.notes = out.notes;
-        this.flash(`Added ${name}`, cx);
+        await call("POST", "/clusters", { name, context: ctx.name, stage: ctx.stage });
+        this.flash(`Added ${name} · discovering what it runs…`, cx);
+        tab.watching = name;
         this.load(cx);
         this.loadContexts(tab, cx);
         this.state(name).open = true;
@@ -637,6 +667,8 @@ export default class Vigie extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(c.context))
         .when(bad > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`${bad} ✗`)))
         .when(s.loading, (e) => e.child(div().text_size(10).text_color(t.dim).child("…")))
+        .when(Boolean(c.discovering), (e) => e.child(div().text_size(10).text_color(t.dim).child("discovering…")))
+        .when(Boolean(c.discovery_error), (e) => e.child(div().id(`vigie-derr-${c.name}`).text_size(10).text_color(t.ansi1).child("discovery failed").tooltip(c.discovery_error)))
         .child(div().text_size(10).text_color(stageColor(t, c.stage)).child(c.stage));
     }
     if (r.type === "section") return h_flex().id(r.key).h(TREE_ROW).flex_none().pl(8 + r.depth * 14).items_end().pb(3).text_size(10.5).text_color(t.dim).child(r.text);
@@ -716,6 +748,9 @@ export default class Vigie extends View {
         .child(svg("mods/vigie/vigie.svg").size(14).text_color(t.muted))
         .child(div().font_semibold().child("Clusters"))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.repo?.name ?? ""))
+        .child(div().id("vigie-alerts-open").px(6).rounded(5).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .text_color((this.alerts?.alerts ?? []).length ? t.ansi1 : t.dim).tooltip("Alerts")
+          .on_click((_e, cx) => this.openAlerts(cx)).child((this.alerts?.alerts ?? []).length ? `● ${this.alerts.alerts.length}` : "○"))
         .child(div().id("vigie-add").px(6).rounded(5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Add a cluster").on_click((_e, cx) => this.openAdd(cx)).child("+"))
         .child(div().id("vigie-help-open").px(6).rounded(5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -774,6 +809,7 @@ export default class Vigie extends View {
 
   render(cx) {
     const t = theme(), tab = this.activeTab();
+    if (this.statusMode) return v_flex().id("vigie-root").size_full().text_color(t.foreground).child(statusBody(this, t));
     return v_flex().id("vigie-root").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_action("vigie_ask_cancel", (_e, cx) => { const x = this.activeTab(); if (x) closeAsk(this, x, cx); })
@@ -808,6 +844,7 @@ export default class Vigie extends View {
             .when(tab?.kind === "add", (e) => e.child(addBody(this, tab, t)))
             .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
             .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))
+            .when(tab?.kind === "alerts", (e) => e.child(alertsBody(this, tab, t)))
             .when(tab?.kind === "dashboard", (e) => e.child(dashboardBody(this, tab, t)))))))
       .when(Boolean(this.ctx), (e) => e.child(menuLayer(this, t, settings().zoom ?? 1)))
       .when(Boolean(this.toast), (e) => e.child(div().absolute().bottom(14).right(14).px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).child(this.toast)));

@@ -7,6 +7,7 @@ use anyhow::Result;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::{Api, ListParams};
 use serde::Serialize;
+use std::time::Duration;
 
 #[derive(Serialize, Default, Debug)]
 pub struct Found {
@@ -216,43 +217,93 @@ async fn argocd(client: &kube::Client, notes: &mut Vec<String>) -> Option<Argo> 
     }
 }
 
-pub async fn discover(client: &kube::Client) -> Result<Found> {
-    let mut found = Found::default();
-    let services = Api::<Service>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map_err(crate::kube::explain)?
-        .items;
-    found.argocd = argocd(client, &mut found.notes).await;
+const PROBE: Duration = Duration::from_secs(8);
 
-    for c in metrics_candidates(&services) {
-        match answers_promql(client, &c.ep).await {
-            Ok(()) => {
-                found.metrics = Some(c.ep);
-                break;
-            }
-            Err(e) => found.notes.push(format!(
-                "metrics: {} doesn't answer PromQL: {e}",
-                c.ep.describe()
-            )),
+/// The first candidate (by preference) that answers, probing them all at once, each for at most
+/// PROBE; and why the others didn't.
+async fn first_answering<F, Fut>(
+    candidates: Vec<Candidate>,
+    what: &str,
+    probe: F,
+) -> (Option<Endpoint>, Vec<String>)
+where
+    F: Fn(Endpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let checks = candidates.into_iter().map(|c| {
+        let p = probe(c.ep.clone());
+        async move {
+            let r = match tokio::time::timeout(PROBE, p).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("no answer in {}s", PROBE.as_secs())),
+            };
+            (c.ep, r)
+        }
+    });
+    let mut found = None;
+    let mut notes = vec![];
+    for (ep, r) in futures::future::join_all(checks).await {
+        match r {
+            Ok(()) if found.is_none() => found = Some(ep),
+            Ok(()) => {}
+            Err(e) => notes.push(format!("{what}: {} doesn't answer: {e}", ep.describe())),
         }
     }
+    (found, notes)
+}
+
+/// Each step has a time limit, so a slow API server or an unreachable service can't hold it up.
+pub async fn discover(client: &kube::Client) -> Result<Found> {
+    discover_with(client, false).await
+}
+
+/// `progress`: each step and how long it took, on stderr (for `vigie add` in a terminal).
+pub async fn discover_with(client: &kube::Client, progress: bool) -> Result<Found> {
+    let start = std::time::Instant::now();
+    let step = |what: &str| {
+        if progress {
+            eprintln!("  {:>5.1}s  {what}", start.elapsed().as_secs_f32());
+        }
+    };
+    let mut found = Found::default();
+    step("listing services");
+    let services = tokio::time::timeout(
+        Duration::from_secs(20),
+        Api::<Service>::all(client.clone()).list(&ListParams::default()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the API server didn't list the services in 20s"))?
+    .map_err(crate::kube::explain)?
+    .items;
+    let mut argo_notes = vec![];
+    let argo = async {
+        match tokio::time::timeout(Duration::from_secs(15), argocd(client, &mut argo_notes)).await {
+            Ok(a) => a,
+            Err(_) => {
+                argo_notes.push("Argo CD: listing Applications took more than 15s".into());
+                None
+            }
+        }
+    };
+    let metrics = first_answering(metrics_candidates(&services), "metrics", |ep| async move {
+        answers_promql(client, &ep).await
+    });
+    let logs = first_answering(log_candidates(&services), "logs", |ep| async move {
+        answers_logs(client, &ep).await
+    });
+    let (argocd, (metrics, metric_notes), (logs, log_notes)) = tokio::join!(argo, metrics, logs);
+    step("done");
+    found.argocd = argocd;
+    found.notes.extend(argo_notes);
+    found.metrics = metrics;
+    found.logs = logs;
     if found.metrics.is_none() {
-        found.notes.push("metrics: no Prometheus-compatible service found (Prometheus, VictoriaMetrics, Thanos, Mimir); CPU and memory charts need one".into());
-    }
-    for c in log_candidates(&services) {
-        match answers_logs(client, &c.ep).await {
-            Ok(()) => {
-                found.logs = Some(c.ep);
-                break;
-            }
-            Err(e) => found
-                .notes
-                .push(format!("logs: {} doesn't answer: {e}", c.ep.describe())),
-        }
+        found.notes.extend(metric_notes);
+        found.notes.push("metrics: no Prometheus-compatible service answered (Prometheus, VictoriaMetrics, Thanos, Mimir); CPU and memory charts need one".into());
     }
     if found.logs.is_none() {
-        found.notes.push("logs: no Loki or VictoriaLogs found; logs come from the pods themselves (live, no history)".into());
+        found.notes.extend(log_notes);
+        found.notes.push("logs: no Loki or VictoriaLogs answered; logs come from the pods themselves (live, no history)".into());
     }
     Ok(found)
 }
