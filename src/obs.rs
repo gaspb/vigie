@@ -74,7 +74,7 @@ pub async fn get(client: &kube::Client, ep: &Endpoint, path: &str) -> Result<Str
                 s.message
             ),
             kube::Error::Api(s) if s.code == 503 => {
-                anyhow::anyhow!("{svc} has no ready endpoint: {}", s.message)
+                anyhow::anyhow!("the API server cannot reach {svc}: {}", s.message)
             }
             kube::Error::Api(s) => anyhow::anyhow!("{svc}: {} ({})", s.message, s.code),
             other => anyhow::anyhow!("{svc}: {other}"),
