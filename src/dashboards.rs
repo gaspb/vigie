@@ -1,9 +1,10 @@
-//! The cluster's Grafana dashboards, read where they're provisioned from: ConfigMaps labelled
-//! `grafana_dashboard` (kube-prometheus-stack, Grafana's sidecar) and grafana-operator's
-//! GrafanaDashboard resources. No Grafana URL or token: their PromQL runs against the cluster's
-//! metrics backend, with the variables filled from what you're looking at.
+//! The cluster's Grafana dashboards. With Grafana connected (`vigie grafana-connect`), all of
+//! Grafana's, run by Grafana (see grafana.rs). Otherwise read where they're provisioned from:
+//! ConfigMaps labelled `grafana_dashboard` (kube-prometheus-stack, Grafana's sidecar) and
+//! grafana-operator's GrafanaDashboard resources, their PromQL run against the cluster's metrics
+//! backend. Either way the variables are filled from what you're looking at.
 
-use crate::config::Endpoint;
+use crate::config::{Cluster, Endpoint};
 use crate::obs;
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -23,6 +24,11 @@ pub struct Dashboard {
     /// What it's about, from its variables: workload, pod, namespace or cluster.
     pub scope: &'static str,
     pub panels: Vec<Panel>,
+    /// `grafana` (read from Grafana's API, run by Grafana) or `cluster`.
+    pub source: &'static str,
+    /// Grafana's variables as written, for resolving a `$datasource`.
+    #[serde(skip)]
+    pub templating: Value,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -37,6 +43,8 @@ pub struct Panel {
     pub kind: String,
     pub unit: Option<String>,
     pub queries: Vec<Query>,
+    #[serde(skip)]
+    pub datasource: Value,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -45,16 +53,20 @@ pub struct Query {
     pub legend: Option<String>,
     /// What a table panel calls this query's column (its `Value #A` override).
     pub column: Option<String>,
+    /// The query as Grafana has it, to send back to Grafana.
+    #[serde(skip)]
+    pub target: Value,
 }
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().map(String::from).filter(|x| !x.is_empty())
 }
 
-fn panels(list: &Value, out: &mut Vec<Panel>) {
+/// Panels with queries; `every`: whatever their datasource (Grafana runs them), else PromQL only.
+fn panels(list: &Value, out: &mut Vec<Panel>, every: bool) {
     for p in list.as_array().into_iter().flatten() {
         if p["type"] == "row" {
-            panels(&p["panels"], out);
+            panels(&p["panels"], out, every);
             continue;
         }
         let loki = |t: &Value| {
@@ -63,6 +75,16 @@ fn panels(list: &Value, out: &mut Vec<Panel>) {
                 || t["expr"]
                     .as_str()
                     .is_some_and(|e| e.trim_start().starts_with('{'))
+        };
+        let grafana_itself = |t: &Value| {
+            let ds = if t["datasource"].is_null() {
+                &p["datasource"]
+            } else {
+                &t["datasource"]
+            };
+            ["grafana", "datasource", "-- Grafana --", "-- Dashboard --"]
+                .iter()
+                .any(|x| ds["type"] == *x || ds["uid"] == *x || ds == *x)
         };
         // Table columns are named by an override or a rename transformation of `Value #<refId>`.
         let column = |ref_id: &str| -> Option<String> {
@@ -92,14 +114,25 @@ fn panels(list: &Value, out: &mut Vec<Panel>) {
             .into_iter()
             .flatten()
             .enumerate()
-            .filter(|(_, t)| t["hide"] != true && !loki(t))
+            .filter(|(_, t)| t["hide"] != true && if every { !grafana_itself(t) } else { !loki(t) })
             .filter_map(|(i, t)| {
                 let ref_id =
                     s(&t["refId"]).unwrap_or_else(|| ((b'A' + (i as u8 % 26)) as char).to_string());
+                let expr = if every {
+                    ["expr", "rawSql", "query", "sql", "rawQuery", "queryText"]
+                        .iter()
+                        .find_map(|f| s(&t[*f]))
+                        .unwrap_or_default()
+                } else {
+                    s(&t["expr"])?
+                };
+                let mut target = t.clone();
+                target["refId"] = json!(ref_id);
                 Some(Query {
-                    expr: s(&t["expr"])?,
+                    expr,
                     legend: s(&t["legendFormat"]),
                     column: column(&ref_id),
+                    target,
                 })
             })
             .collect();
@@ -111,6 +144,7 @@ fn panels(list: &Value, out: &mut Vec<Panel>) {
             kind: s(&p["type"]).unwrap_or_else(|| "timeseries".into()),
             unit: s(&p["fieldConfig"]["defaults"]["unit"]).or_else(|| s(&p["yaxes"][0]["format"])),
             queries,
+            datasource: p["datasource"].clone(),
         });
     }
 }
@@ -127,11 +161,20 @@ const WORKLOAD_VARS: &[&str] = &[
 ];
 
 pub fn parse(d: &Value, id: String) -> Option<Dashboard> {
+    parse_with(d, id, false)
+}
+
+/// A dashboard read from Grafana's API: every panel kept, whatever its datasource.
+pub fn parse_grafana(d: &Value, id: String) -> Option<Dashboard> {
+    parse_with(d, id, true)
+}
+
+fn parse_with(d: &Value, id: String, grafana: bool) -> Option<Dashboard> {
     let title = s(&d["title"])?;
     let mut list = vec![];
-    panels(&d["panels"], &mut list);
+    panels(&d["panels"], &mut list, grafana);
     for row in d["rows"].as_array().into_iter().flatten() {
-        panels(&row["panels"], &mut list);
+        panels(&row["panels"], &mut list, grafana);
     }
     let vars: Vec<Var> = d["templating"]["list"]
         .as_array()
@@ -174,6 +217,8 @@ pub fn parse(d: &Value, id: String) -> Option<Dashboard> {
         vars,
         scope,
         panels: list,
+        source: if grafana { "grafana" } else { "cluster" },
+        templating: d["templating"]["list"].clone(),
     })
 }
 
@@ -351,15 +396,18 @@ pub fn expand(
             if !e.contains(&form) {
                 continue;
             }
-            if is_re {
-                e = e.replace(&format!("!=\"{form}\""), &format!("!~\"{val}\""));
-                e = e.replace(&format!("=\"{form}\""), &format!("=~\"{val}\""));
-                e = e.replace(&format!("=~\"{form}\""), &format!("=~\"{val}\""));
-            } else {
-                e = e.replace(
-                    &format!("=~\"{form}\""),
-                    &format!("=~\"{}\"", regex_escape(&val)),
-                );
+            // PromQL quotes with " or '.
+            for q in ['"', '\''] {
+                if is_re {
+                    e = e.replace(&format!("!={q}{form}{q}"), &format!("!~{q}{val}{q}"));
+                    e = e.replace(&format!("={q}{form}{q}"), &format!("=~{q}{val}{q}"));
+                    e = e.replace(&format!("=~{q}{form}{q}"), &format!("=~{q}{val}{q}"));
+                } else {
+                    e = e.replace(
+                        &format!("=~{q}{form}{q}"),
+                        &format!("=~{q}{}{q}", regex_escape(&val)),
+                    );
+                }
             }
             e = e.replace(&form, &val);
         }
@@ -367,7 +415,7 @@ pub fn expand(
     e
 }
 
-fn legend(format: Option<&str>, labels: &serde_json::Map<String, Value>) -> String {
+pub fn legend(format: Option<&str>, labels: &serde_json::Map<String, Value>) -> String {
     match format {
         Some(f) if f != "__auto" => {
             let mut out = f.to_string();
@@ -482,14 +530,56 @@ pub fn for_workload(all: &[Dashboard]) -> Vec<&Dashboard> {
 
 pub fn summary(d: &Dashboard) -> Value {
     json!({
-        "id": d.id, "uid": d.uid, "title": d.title, "tags": d.tags, "scope": d.scope,
+        "id": d.id, "uid": d.uid, "title": d.title, "tags": d.tags, "scope": d.scope, "source": d.source,
         "vars": d.vars.iter().map(|v| v.name.clone()).collect::<Vec<_>>(), "panels": d.panels.len(),
     })
 }
 
-pub async fn load(client: &kube::Client, wanted: &str) -> Result<Dashboard> {
-    let all = list(client).await?;
+/// Grafana's dashboards when it's connected (`vigie grafana-connect`), else the cluster's.
+pub async fn list_for(client: &kube::Client, name: &str, c: &Cluster) -> Result<Vec<Dashboard>> {
+    match (&c.grafana, crate::grafana::token(name)) {
+        (Some(ep), Some(token)) => crate::grafana::dashboards(client, ep, &token)
+            .await
+            .context("reading Grafana's dashboards (`vigie grafana-connect` makes a new token)"),
+        _ => list(client).await,
+    }
+}
+
+pub async fn load(
+    client: &kube::Client,
+    name: &str,
+    c: &Cluster,
+    wanted: &str,
+) -> Result<Dashboard> {
+    let all = list_for(client, name, c).await?;
     find(&all, wanted).cloned().context("dashboard")
+}
+
+/// These panels with their data: run by Grafana when the dashboard comes from it, else as PromQL
+/// against the cluster's metrics backend.
+pub async fn render_for(
+    client: &kube::Client,
+    name: &str,
+    c: &Cluster,
+    d: &Dashboard,
+    vars: &HashMap<String, Value>,
+    range: i64,
+    only: Option<&[usize]>,
+) -> Result<Value> {
+    if d.source == "grafana" {
+        let ep = c
+            .grafana
+            .as_ref()
+            .context("Grafana isn't connected to this cluster any more")?;
+        let token = crate::grafana::token(name)
+            .context("no Grafana token: `vigie grafana-connect` makes one")?;
+        return Ok(crate::grafana::render(client, ep, &token, d, vars, range, only).await);
+    }
+    let ep = c
+        .metrics
+        .as_ref()
+        .context("no metrics backend found in this cluster")?;
+    Ok(render(client, ep, d, vars, range, only).await)
 }
 
 type Parsed = (std::time::Instant, std::sync::Arc<Vec<Dashboard>>);
@@ -502,6 +592,7 @@ impl Cache {
     pub async fn get(
         &self,
         cluster: &str,
+        c: &Cluster,
         client: &kube::Client,
         fresh: bool,
     ) -> Result<std::sync::Arc<Vec<Dashboard>>> {
@@ -512,7 +603,7 @@ impl Cache {
         {
             return Ok(all.clone());
         }
-        let all = std::sync::Arc::new(list(client).await?);
+        let all = std::sync::Arc::new(list_for(client, cluster, c).await?);
         m.insert(
             cluster.to_string(),
             (std::time::Instant::now(), all.clone()),

@@ -4,6 +4,7 @@ mod config;
 mod dashboards;
 mod discover;
 mod forward;
+mod grafana;
 mod kube;
 mod obs;
 mod panel;
@@ -191,6 +192,22 @@ enum Cmd {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Connect vigie to the cluster's Grafana: all its dashboards, every panel run by Grafana.
+    /// Makes a Viewer service account `vigie` and a token with Grafana's admin login, read from the
+    /// cluster (or asked for); on prod, --confirm <cluster>. `--token-stdin` takes a token instead.
+    GrafanaConnect {
+        name: Option<String>,
+        /// Grafana's URL, when it isn't found in the cluster (or to reach it another way).
+        #[arg(long)]
+        url: Option<String>,
+        /// A token you made (a Viewer service account's), read from stdin.
+        #[arg(long)]
+        token_stdin: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Forget the cluster's Grafana token (dashboards come from the cluster's ConfigMaps again).
+    GrafanaForget { name: Option<String> },
     /// The engine behind the herdr panel.
     Serve {
         /// Start it in the background if it isn't running; print {url, token}.
@@ -349,6 +366,31 @@ fn health_mark(s: &str) -> &'static str {
     }
 }
 
+/// A line typed without echo (a password), when there's a terminal.
+fn read_hidden(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    anyhow::ensure!(stdin.is_terminal(), "no terminal to ask on");
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let fd = libc::STDIN_FILENO;
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    let saved = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
+    if saved {
+        let mut quiet = term;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if saved {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
+    }
+    eprintln!();
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn guard(name: &str, c: &config::Cluster, confirm: Option<&str>) -> Result<()> {
     if c.prod() && confirm != Some(name) {
         bail!("{name} is prod: add --confirm {name} (only if the user asked for this)");
@@ -435,7 +477,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 );
             }
             println!("added {name} (context {}, stage {})", c.context, c.stage);
-            print_found(&c, &found);
+            print_found(&name, &c, &found);
             Ok(())
         }
         Cmd::Rm { name } => {
@@ -470,7 +512,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 );
             }
             println!("{name}:");
-            print_found(&c, &found);
+            print_found(&name, &c, &found);
             Ok(())
         }
         Cmd::Ls => {
@@ -490,6 +532,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 "ARGO CD".into(),
                 "METRICS".into(),
                 "LOGS".into(),
+                "GRAFANA".into(),
             ]];
             for (n, c) in &cfg.clusters {
                 rows.push(vec![
@@ -505,6 +548,11 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                     c.logs
                         .as_ref()
                         .map_or("pods only".into(), |m| m.kind.clone()),
+                    match (&c.grafana, grafana::token(n)) {
+                        (Some(_), Some(_)) => "connected".into(),
+                        (Some(_), None) => "found".into(),
+                        _ => "-".into(),
+                    },
                 ]);
             }
             table(&rows);
@@ -1054,8 +1102,8 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             Ok(())
         }
         Cmd::Dashboards { workloads } => {
-            let (_, _, client) = client(cluster).await?;
-            let all = dashboards::list(&client).await?;
+            let (name, c, client) = client(cluster).await?;
+            let all = dashboards::list_for(&client, &name, &c).await?;
             let shown: Vec<&dashboards::Dashboard> = if workloads {
                 dashboards::for_workload(&all)
             } else {
@@ -1071,7 +1119,12 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             }
             if shown.is_empty() {
                 println!(
-                    "no Grafana dashboard found (ConfigMaps labelled grafana_dashboard, or GrafanaDashboard resources)"
+                    "{}",
+                    if c.grafana.is_some() && grafana::token(&name).is_some() {
+                        "Grafana has no dashboard"
+                    } else {
+                        "no Grafana dashboard found (ConfigMaps labelled grafana_dashboard, or GrafanaDashboard resources; `vigie grafana-connect` reads all of Grafana's)"
+                    }
                 );
             }
             let mut rows = vec![vec![
@@ -1101,12 +1154,8 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             namespace,
             since,
         } => {
-            let (_, c, client) = client(cluster).await?;
-            let ep = c
-                .metrics
-                .as_ref()
-                .context("no metrics backend in this cluster (`vigie discover` looks again)")?;
-            let d = dashboards::load(&client, &name).await?;
+            let (cname, c, client) = client(cluster).await?;
+            let d = dashboards::load(&client, &cname, &c, &name).await?;
             let workload = match target.as_deref() {
                 Some(t) => Some(
                     workloads::parse_kind(t)
@@ -1115,9 +1164,16 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 None => None,
             };
             let vars = dashboards::context(namespace.as_deref(), workload);
-            let out =
-                dashboards::render(&client, ep, &d, &vars, kube::parse_duration(&since)?, None)
-                    .await;
+            let out = dashboards::render_for(
+                &client,
+                &cname,
+                &c,
+                &d,
+                &vars,
+                kube::parse_duration(&since)?,
+                None,
+            )
+            .await?;
             if json_out {
                 return print_json(&out);
             }
@@ -1176,6 +1232,95 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             println!("sync of {n} started (`vigie app {n}` follows it)");
             Ok(())
         }
+        Cmd::GrafanaConnect {
+            name,
+            url,
+            token_stdin,
+            confirm,
+        } => {
+            let (name, mut c, client) = client(name.as_deref().or(cluster)).await?;
+            let ep = match url {
+                Some(u) => config::Endpoint {
+                    kind: "grafana".into(),
+                    url: Some(u),
+                    ..Default::default()
+                },
+                None => match c.grafana.clone() {
+                    Some(g) => g,
+                    None => {
+                        let services =
+                            ::kube::Api::<k8s_openapi::api::core::v1::Service>::all(client.clone())
+                                .list(&Default::default())
+                                .await
+                                .map_err(kube::explain)?
+                                .items;
+                        grafana::find(&client, &services)
+                            .await
+                            .context("no Grafana found in this cluster: --url <its URL>")?
+                    }
+                },
+            };
+            let token = if token_stdin {
+                let mut t = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut t)?;
+                t.trim().to_string()
+            } else {
+                guard(&name, &c, confirm.as_deref()).map_err(|_| {
+                    anyhow::anyhow!("{name} is prod: this makes a service account in its Grafana; add --confirm {name} (only if the user asked for this)")
+                })?;
+                let login = grafana::admin_login(&client, &ep).await;
+                let made = match &login {
+                    Ok((user, pass)) => grafana::make_token(&client, &ep, user, pass).await,
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                match made {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // Can't read the Secret, or its password is stale: ask.
+                        eprintln!(
+                            "vigie couldn't use Grafana's admin login from the cluster: {e:#}"
+                        );
+                        let user = login.map(|(u, _)| u).unwrap_or_else(|_| "admin".into());
+                        let pass = read_hidden(&format!(
+                            "Grafana password for {user} (used once, not kept): "
+                        ))
+                        .context(
+                            "or pass a token you made: vigie grafana-connect --token-stdin < token",
+                        )?;
+                        grafana::make_token(&client, &ep, &user, &pass).await?
+                    }
+                }
+            };
+            anyhow::ensure!(!token.is_empty(), "no token");
+            let n = grafana::check(&client, &ep, &token)
+                .await
+                .context("the token doesn't work")?;
+            let path = grafana::save_token(&name, &token)?;
+            c.grafana = Some(ep.clone());
+            let mut cfg = config::load()?;
+            cfg.clusters.insert(name.clone(), c);
+            config::save(&cfg)?;
+            if json_out {
+                return print_json(
+                    &json!({ "cluster": name, "grafana": ep.describe(), "dashboards": n, "token": path }),
+                );
+            }
+            println!(
+                "{name}: Grafana connected ({}), {n} dashboards; its token is in {}",
+                ep.describe(),
+                path.display()
+            );
+            Ok(())
+        }
+        Cmd::GrafanaForget { name } => {
+            let (name, _, _) = client(name.as_deref().or(cluster)).await?;
+            if grafana::forget_token(&name)? {
+                println!("{name}: Grafana token forgotten (the service account stays in Grafana)");
+            } else {
+                println!("{name}: no Grafana token");
+            }
+            Ok(())
+        }
         Cmd::Restart {
             target,
             namespace,
@@ -1210,7 +1355,7 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn print_found(c: &config::Cluster, f: &discover::Found) {
+fn print_found(name: &str, c: &config::Cluster, f: &discover::Found) {
     match &c.argocd {
         Some(a) => println!("  Argo CD   ✓ apps in {}", a.namespaces.join(", ")),
         None => println!("  Argo CD   -"),
@@ -1222,6 +1367,17 @@ fn print_found(c: &config::Cluster, f: &discover::Found) {
     match &c.logs {
         Some(m) => println!("  logs      ✓ {}", m.describe()),
         None => println!("  logs      from the pods (no Loki or VictoriaLogs found)"),
+    }
+    match &c.grafana {
+        Some(g) if grafana::token(name).is_some() => println!(
+            "  Grafana   ✓ {} (connected: all its dashboards)",
+            g.describe()
+        ),
+        Some(g) => println!(
+            "  Grafana   {} (`vigie grafana-connect {name}` reads all its dashboards)",
+            g.describe()
+        ),
+        None => println!("  Grafana   -"),
     }
     let misses: Vec<_> = f
         .notes

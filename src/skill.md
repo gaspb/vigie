@@ -15,8 +15,9 @@ right context, knows where Prometheus and Loki are, and puts what's wrong first.
 - `vigie promql '<query>' [--since 1h]` · last/min/max per series (`--json` for the points).
   Containers: `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` (labels namespace, pod, container).
 - `vigie alerts` · what's alerting now: apps degraded or failing to sync, failing workloads, firing Prometheus alerts.
-- `vigie dashboards` · the Grafana dashboards provisioned in the cluster. `vigie dashboard "<title>" --for deploy/api -n ns`
-  runs one with its variables filled for that workload (last value per series; `--json` for the points).
+- `vigie dashboards` · the cluster's Grafana dashboards: all of Grafana's when it's connected (GRAFANA `connected` in
+  `vigie ls`), else the ones provisioned in the cluster. `vigie dashboard "<title>" --for deploy/api -n ns` runs one
+  with its variables filled for that workload (last value per series; `--json` for the points; tables for SQL panels).
 - `vigie logql '<query>' [--since 1h]` · the log backend's language (LogQL for Loki, LogsQL for VictoriaLogs).
 - `--json` on any command gives structured output.
 
@@ -33,3 +34,9 @@ Tailscale: often a `-nb`/`-ts` suffix or an annotation), internal DNS names the 
 `vigie discover <cluster> --metrics-url <url>` (any Prometheus-compatible API) or `--logs-url <url>` (Loki or
 VictoriaLogs): vigie checks the URL answers before keeping it, and keeps it over what discovery finds. Tell the user
 which URL you set.
+
+When `vigie ls` shows GRAFANA `found` (not `connected`), `vigie grafana-connect <cluster>` gives you all of Grafana's
+dashboards, every panel run by Grafana (ClickHouse, Postgres… too). It makes a Viewer service account `vigie` in that
+Grafana with its admin login, so ask the user first; on prod it needs `--confirm <cluster>`, only if they asked. When
+vigie can't read the admin login, it asks for the password in the terminal: let the user run it themselves, or take a
+token they give you with `--token-stdin`. Grafana not found: `--url <its URL>`.

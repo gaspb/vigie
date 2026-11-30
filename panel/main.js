@@ -553,7 +553,8 @@ export default class Vigie extends View {
   /** The cluster's Grafana dashboards, read once per panel (↻ reads them again). */
   loadDashboards(cluster, cx, again = false) {
     const s = this.state(cluster);
-    if (!this.cluster(cluster)?.metrics || (s.dashboards && !again) || s.dashboards?.loading) return;
+    const c = this.cluster(cluster);
+    if (!(c?.metrics || c?.grafana) || (s.dashboards && !again) || s.dashboards?.loading) return;
     s.dashboards = { list: s.dashboards?.list ?? null, loading: true, error: null };
     cx.spawn(async (cx) => {
       try { s.dashboards = { list: (await call("GET", `/clusters/${enc(cluster)}/dashboards`)).dashboards, loading: false, error: null }; }
@@ -916,7 +917,7 @@ export default class Vigie extends View {
         { label: "Overview", run: (cx) => this.openOverview(name, cx) },
         c?.metrics && { label: "Metrics (PromQL)", run: (cx) => this.openQuery(name, "promql", cx) },
         c?.logs && { label: "Logs query", run: (cx) => this.openQuery(name, "logql", cx) },
-        c?.metrics && { label: "Grafana dashboards", run: (cx) => this.openDashboards(name, cx) },
+        (c?.metrics || c?.grafana) && { label: "Grafana dashboards", run: (cx) => this.openDashboards(name, cx) },
         { label: "Discover again", run: (cx) => this.rediscover(name, cx) },
         "-",
         { label: "Copy name", run: (cx) => this.copy(name, "the name", cx) },

@@ -14,6 +14,7 @@ pub struct Found {
     pub argocd: Option<Argo>,
     pub metrics: Option<Endpoint>,
     pub logs: Option<Endpoint>,
+    pub grafana: Option<Endpoint>,
     /// What was tried and why it didn't fit, for when nothing is found.
     pub notes: Vec<String>,
 }
@@ -341,9 +342,12 @@ pub async fn discover_with(client: &kube::Client, progress: bool) -> Result<Foun
         let labels = answers_logs(client, &ep).await?;
         Ok(Endpoint { labels, ..ep })
     });
-    let (argocd, (metrics, metric_notes), (logs, log_notes)) = tokio::join!(argo, metrics, logs);
+    let grafana = crate::grafana::find(client, &services);
+    let (argocd, (metrics, metric_notes), (logs, log_notes), grafana) =
+        tokio::join!(argo, metrics, logs, grafana);
     step("done");
     found.argocd = argocd;
+    found.grafana = grafana;
     found.notes.extend(argo_notes);
     found.metrics = metrics;
     found.logs = logs;

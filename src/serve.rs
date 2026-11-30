@@ -139,6 +139,8 @@ pub fn cluster_row(name: &str, c: &Cluster) -> Value {
         "argocd": c.argocd.as_ref().map(|a| &a.namespaces),
         "metrics": c.metrics.as_ref().map(|m| m.describe()),
         "logs": c.logs.as_ref().map(|m| m.describe()),
+        "grafana": c.grafana.as_ref().map(|m| m.describe()),
+        "grafana_connected": c.grafana.is_some() && crate::grafana::token(name).is_some(),
         "discovered": c.discovered,
         "safe": c.safe(), "prod": c.prod(),
     })
@@ -253,6 +255,11 @@ pub fn apply(c: &mut Cluster, f: &discover::Found) {
         .take()
         .filter(|m| m.url.is_some())
         .or_else(|| f.logs.clone());
+    c.grafana = c
+        .grafana
+        .take()
+        .filter(|m| m.url.is_some())
+        .or_else(|| f.grafana.clone());
     c.discovered = Some(k::now() as u64);
 }
 
@@ -626,10 +633,10 @@ async fn object(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
 }
 
 async fn list_dashboards(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
-    let (_, client) = e.cluster(&name).await?;
+    let (c, client) = e.cluster(&name).await?;
     let all = e
         .dashboards
-        .get(&name, &client, q.contains_key("fresh"))
+        .get(&name, &c, &client, q.contains_key("fresh"))
         .await?;
     Ok(Json(
         json!({ "dashboards": all.iter().map(dashboards::summary).collect::<Vec<_>>() }),
@@ -655,15 +662,11 @@ async fn render_dashboard(
     Json(r): Json<RenderReq>,
 ) -> R {
     let (c, client) = e.cluster(&name).await?;
-    let all = e.dashboards.get(&name, &client, false).await?;
+    let all = e.dashboards.get(&name, &c, &client, false).await?;
     let d = dashboards::find(&all, &r.id)?;
     if r.layout {
         return Ok(Json(dashboards::layout(d)));
     }
-    let ep = c
-        .metrics
-        .as_ref()
-        .ok_or_else(|| bad("no metrics backend found in this cluster"))?;
     let range = r
         .range
         .as_deref()
@@ -674,7 +677,9 @@ async fn render_dashboard(
     let workload = r.kind.as_deref().zip(r.name.as_deref());
     let vars = dashboards::context(r.namespace.as_deref(), workload);
     Ok(Json(
-        dashboards::render(&client, ep, d, &vars, range, r.panels.as_deref()).await,
+        dashboards::render_for(&client, &name, &c, d, &vars, range, r.panels.as_deref())
+            .await
+            .map_err(|e| bad(format!("{e:#}")))?,
     ))
 }
 
