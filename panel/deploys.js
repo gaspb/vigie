@@ -5,7 +5,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { notify, shared, setShared } from "herdr";
 import { call } from "./api.js";
-import { copyable } from "./views.js";
+import { copyable, bars } from "./views.js";
 
 const TOLD = "vigie.deploys";
 const FINISHED = ["done", "failed", "unknown"];
@@ -93,10 +93,12 @@ export function deployBody(view, tab, t) {
         .child(copyable(`${id}-ev`, evidence.join("\n")))))
       .child(h_flex().gap(6).pt(4)
         .child(view.button(`${id}-app`, "App", (cx) => view.openApp(f.cluster, f.namespace, f.app, cx), { t }))
+        .when(f.state !== "done", (e) => e.child(view.button(`${id}-ask`, "Ask agent", (cx) => { tab.askFollow = f; tab.cluster = f.cluster; view.ask(tab, cx); }, { t })))
         .when(Boolean(name), (e) => e.child(view.button(`${id}-logs`, "Logs", (cx) => view.openLogs(f.cluster, kind, ns, name, null, cx), { t })))
         .when(f.evidence.length > 0, (e) => e.child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(f.evidence.join("\n"), "what went wrong", cx), { t }))));
   };
   return v_flex().size_full().min_h(0)
+    .child(bars(view, tab, t))
     .child(h_flex().min_h(44).flex_none().px(12).py(6).gap(8).items_center().border_b(1).border_color(t.border)
       .child(div().font_family(font.font_family).text_color(t.accent).child(d.commit.short))
       .child(div().flex_1().min_w(0).truncate().child(d.commit.subject))

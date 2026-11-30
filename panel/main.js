@@ -657,7 +657,7 @@ export default class Vigie extends View {
     const ns = l.namespace ?? l.exported_namespace;
     if (!ns) return null;
     const kinds = { deployment: "Deployment", statefulset: "StatefulSet", daemonset: "DaemonSet", cronjob: "CronJob" };
-    const workload = (kind, name) => ({ name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
+    const workload = (kind, name) => ({ kind, ns, name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
     for (const [k, kind] of Object.entries(kinds)) if (l[k]) return workload(kind, l[k]);
     const rk = l.resource_kind, rn = l.resource_name;
     if (rk === "ReplicaSet" && rn) return workload("Deployment", rn.replace(/-[a-z0-9]+$/, ""));
@@ -665,7 +665,7 @@ export default class Vigie extends View {
     const pod = rk === "Pod" ? rn : l.pod;
     if (!pod) return null;
     const owner = l.owner_kind && l.owner_name ? `${l.owner_kind}/${l.owner_name}` : null;
-    return { name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
+    return { kind: "Pod", ns, name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
   }
 
   openAlerts(cx) {

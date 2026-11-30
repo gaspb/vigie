@@ -595,6 +595,81 @@ async fn diagnose(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R 
     Ok(Json(json!({ "report": report, "text": report.text() })))
 }
 
+#[derive(Deserialize)]
+struct HomeReq {
+    folders: Vec<String>,
+    /// `ns/name` of an Argo CD app.
+    app: Option<String>,
+    kind: Option<String>,
+    ns: Option<String>,
+    name: Option<String>,
+}
+
+/// Which of these folders (herdr's spaces) holds the repo behind an app or a workload, best first:
+/// the code (an image named after the repo), then the manifests (the app's git source), then the name.
+async fn homes(State(e): State<Shared>, Path(name): Path<String>, Json(r): Json<HomeReq>) -> R {
+    let (_, client) = e.cluster(&name).await?;
+    let (label, sources, images) = if let Some(app) = &r.app {
+        let (ns, n) = app.split_once('/').ok_or_else(|| bad("app is ns/name"))?;
+        let a = argo::get(&client, ns, n, None).await?["app"].clone();
+        let list = |k: &str| -> Vec<String> {
+            a[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        };
+        (n.to_string(), list("sources"), list("images"))
+    } else {
+        let (Some(kind), Some(ns), Some(w)) = (&r.kind, &r.ns, &r.name) else {
+            return Err(bad("app, or kind, ns and name"));
+        };
+        let wl = workloads::workload(&client, kind, ns, w).await?;
+        let apps = argo::list(&client, None).await.unwrap_or_default();
+        let sources = apps
+            .iter()
+            .find(|a| {
+                a.destination.as_deref() == Some(ns.as_str())
+                    && wl.images.iter().any(|i| a.images.contains(i))
+            })
+            .map(|a| a.sources.clone())
+            .unwrap_or_default();
+        (w.clone(), sources, wl.images)
+    };
+    let mut folders = r.folders.clone();
+    folders.sort();
+    folders.dedup();
+    let found = tokio::task::spawn_blocking(move || {
+        let rank = |why: &str| ["image", "source", "name"].iter().position(|x| *x == why);
+        let mut found: Vec<(usize, Value)> = folders
+            .iter()
+            .filter(|f| !f.is_empty())
+            .filter_map(|f| {
+                let repo = repo::at(std::path::Path::new(f));
+                let why = match repo::matches(&repo, &label, &sources, &images)? {
+                    "source" if images.iter().any(|i| repo::image_named(&repo, i)) => "image",
+                    why => why,
+                };
+                Some((
+                    rank(why).unwrap_or(9),
+                    json!({ "folder": f, "repo": repo.name, "remote": repo.remote, "why": why }),
+                ))
+            })
+            .collect();
+        found.sort_by_key(|(r, _)| *r);
+        (
+            found.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+            sources,
+            images,
+        )
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?;
+    Ok(Json(
+        json!({ "homes": found.0, "sources": found.1, "images": found.2 }),
+    ))
+}
+
 async fn restart(
     State(e): State<Shared>,
     Path((name, kind, ns, w)): Path<(String, String, String, String)>,
@@ -848,6 +923,7 @@ pub fn run() -> Result<()> {
             .route(&format!("{c}/promql"), post(promql))
             .route(&format!("{c}/logql"), post(logql))
             .route(&format!("{c}/why"), get(diagnose))
+            .route(&format!("{c}/homes"), post(homes))
             .route(&format!("{c}/object"), get(object))
             .route(&format!("{c}/dashboards"), get(list_dashboards))
             .route(&format!("{c}/dashboards/render"), post(render_dashboard))
