@@ -2,7 +2,7 @@
 // under its entry. Pick one or several (click, ⌘/Ctrl-click, Shift-click) to see them whole, copy
 // them or ask an agent about them.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Input, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, Input, Scrollbar } from "gpui-base";
 import { tint, clock } from "./chart.js";
 import { bars, toolbar, seg, errorBox, dimText, copyable, SINCE } from "./views.js";
 
@@ -192,6 +192,8 @@ function badge(t, e) {
     .text_color(c).bg(tint(c, "26")).child(LEVEL_LOOK[lv][0]);
 }
 
+const backendName = (desc) => ({ loki: "Loki", victorialogs: "VictoriaLogs" })[String(desc ?? "").split(" · ")[0]] ?? "the log backend";
+
 const fieldsText = (e) => e.fields.map(([k, v]) => `${k}=${v}`).join("  ");
 
 export function logsBody(view, tab, t) {
@@ -215,51 +217,45 @@ export function logsBody(view, tab, t) {
   const rowBg = (e, on) => (on ? tint(t.accent, "24") : rank(e) === 2 ? tint(t.ansi1, "0c") : t.background);
   const msgColor = (e) => (!e.level && e.guess === "error" ? t.ansi1 : t.foreground);
 
-  let body;
-  if (tab.wrap) {
-    // Wrapped: each entry whole (message, fields, the lines folded under it), the last 1000.
-    const from = Math.max(0, list.length - 1000);
-    body = div().id(`vigie-logs-${tab.id}`).size_full().overflow_y_scroll().track_scroll(tab.wrapScroll).font_family(font.font_family).text_size(size)
-      .children(list.slice(from).map((e, k) => {
-        const i = from + k, on = picked.has(e.key);
-        return h_flex().id(`vigie-logw-${tab.id}-${i}`).items_stretch().cursor_pointer().border_b(1).border_color(tint(t.border, "66"))
-          .bg(rowBg(e, on)).hover((s) => s.bg(on ? tint(t.accent, "30") : t.hover)).on_click((_e, cx) => pick(view, tab, list, i, cx))
-          .child(edge(e, on))
-          .child(h_flex().flex_1().min_w(0).px(10).py(4).gap(10).items_start()
-            .child(div().w(timeW).flex_none().text_color(t.dim).child(time(e.ms)))
-            .child(badge(t, e))
-            .when(showPod, (x) => x.child(podCell(e)))
-            .child(v_flex().flex_1().min_w(0).gap(2)
-              .child(div().text_color(msgColor(e)).child(e.msg || " "))
-              .when(e.more.length > 0, (x) => x.child(v_flex().pl(10).border_l(2).border_color(tint(levelColor(t, e.level ?? e.guess), "55")).text_color(t.muted)
-                .children(e.more.slice(0, 40).map((m) => div().child(m || " ")))))
-              .when(e.fields.length > 0, (x) => x.child(h_flex().flex_wrap().gap(12).text_size(size - 1)
-                .children(e.fields.map(([k2, v]) => h_flex().gap(3).child(div().text_color(t.dim).child(`${k2}`)).child(div().text_color(t.muted).child(v))))))));
-      }));
-  } else {
-    // One line each: the message, then its fields dimmed; the whole entry when picked.
-    body = v_virtual_list(`vigie-logs-${tab.id}`, list.length, ROW, (i) => String(i), (range) => list.slice(range.start, range.end).map((e, k) => {
-      const i = range.start + k, on = picked.has(e.key);
-      return h_flex().id(`vigie-log-${tab.id}-${i}`).h(ROW).items_center().font_family(font.font_family).text_size(size)
-        .bg(rowBg(e, on)).hover((s) => s.bg(on ? tint(t.accent, "30") : t.hover))
+  const older = tab.source === "backend" && tab.older && lines.length > 0 && div().id(`vigie-logs-older-${tab.id}`).px(14).py(6).text_size(11.5).text_color(t.accent).cursor_pointer()
+    .hover((s) => s.bg(t.hover)).on_click((_e, cx) => view.loadOlder(tab, cx)).child(tab.loadingOlder ? "Loading older lines…" : `Load older (before ${clock(Number(lines[0].ts) / 1e9, true)})`);
+  // One plain list (herdr's virtual list draws nothing): one line each, or each entry whole when wrapped.
+  const from = tab.follow ? Math.max(0, list.length - 1000) : Math.max(0, list.length - 5000);
+  const row = (e, i) => {
+    const on = picked.has(e.key);
+    const cells = h_flex().flex_1().min_w(0).px(10).gap(10)
+      .child(div().w(timeW).flex_none().text_color(t.dim).child(time(e.ms)))
+      .child(badge(t, e))
+      .when(showPod, (x) => x.child(podCell(e)));
+    return h_flex().id(`vigie-log-${tab.id}-${i}`).cursor_pointer()
+      .bg(rowBg(e, on)).hover((s) => s.bg(on ? tint(t.accent, "30") : t.hover)).on_click((_e, cx) => pick(view, tab, list, i, cx))
+      .when(!tab.wrap, (x) => x.h(ROW).items_center()
         .child(edge(e, on))
-        .child(h_flex().flex_1().min_w(0).h_full().px(10).gap(10).items_center()
-          .child(div().w(timeW).flex_none().text_color(t.dim).child(time(e.ms)))
-          .child(badge(t, e))
-          .when(showPod, (x) => x.child(podCell(e)))
+        .child(cells.h_full().items_center()
           .child(div().min_w(0).max_w(900).truncate().text_color(msgColor(e)).child(e.msg || " "))
-          .when(e.more.length > 0, (x) => x.child(div().flex_none().px(5).rounded(4).text_size(10).text_color(t.muted).bg(t.raised).child(`+${e.more.length}`)))
-          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(fieldsText(e))));
-    })).size_full().track_scroll(tab.scroll).on_item_click((key, cx) => pick(view, tab, list, Number(key), cx));
-  }
+          .when(e.more.length > 0, (y) => y.child(div().flex_none().px(5).rounded(4).text_size(10).text_color(t.muted).bg(t.raised).child(`+${e.more.length}`)))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(fieldsText(e)))))
+      .when(tab.wrap, (x) => x.items_stretch().border_b(1).border_color(tint(t.border, "66"))
+        .child(edge(e, on))
+        .child(cells.py(4).items_start()
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().text_color(msgColor(e)).child(e.msg || " "))
+            .when(e.more.length > 0, (y) => y.child(v_flex().pl(10).border_l(2).border_color(tint(levelColor(t, e.level ?? e.guess), "55")).text_color(t.muted)
+              .children(e.more.slice(0, 40).map((m) => div().child(m || " ")))))
+            .when(e.fields.length > 0, (y) => y.child(h_flex().flex_wrap().gap(12).text_size(size - 1)
+              .children(e.fields.map(([k, v]) => h_flex().gap(3).child(div().text_color(t.dim).child(k)).child(div().text_color(t.muted).child(v)))))))));
+  };
+  const body = div().id(`vigie-logs-${tab.id}`).size_full().overflow_y_scroll().track_scroll(tab.wrapScroll).font_family(font.font_family).text_size(size)
+    .when(Boolean(older) && from === 0, (x) => x.child(older))
+    .children(list.slice(from).map((e, k) => row(e, from + k)));
 
   return v_flex().size_full().min_h(0)
     .child(toolbar(t, [
       div().font_semibold().child(tab.pod ?? `${tab.wkind}/${tab.name}`),
       div().text_size(11.5).text_color(t.dim).child(tab.ns),
       seg(`vigie-logs-src-${tab.id}`, t, c?.logs ? ["pods", "backend"] : ["pods"], tab.source, (s, cx) => { tab.source = s; tab.picked = null; view.loadLogs(tab, cx); },
-        (s) => (s === "pods" ? "Live" : `History · ${c.logs.split(" · ")[0]}`)),
-      seg(`vigie-logs-since-${tab.id}`, t, SINCE, tab.since, (s, cx) => { tab.since = s; tab.picked = null; view.loadLogs(tab, cx); }),
+        (s) => (s === "pods" ? "Pods · now" : `${backendName(c.logs)} · history`)),
+      seg(`vigie-logs-since-${tab.id}`, t, tab.source === "backend" ? [...SINCE, "7d"] : SINCE, tab.since, (s, cx) => { tab.since = s; tab.picked = null; view.loadLogs(tab, cx); }),
       seg(`vigie-logs-lv-${tab.id}`, t, LEVEL_FILTERS, tab.levels ?? "all", (s, cx) => { tab.levels = s; view.followEnd(tab); cx.notify(); },
         (s) => ({ all: "All", warn: "Warnings", error: "Errors" })[s]),
       h_flex().h(28).w(150).px(8).items_center().rounded(6).border_1().border_color(t.border).key_context("VigieGrep")
@@ -280,7 +276,9 @@ export function logsBody(view, tab, t) {
     .when(picked.size > 0, (e) => e.child(detail(view, tab, t, all.filter((x) => picked.has(x.key)), { font, size, podColor })))
     .child(h_flex().h(26).flex_none().px(12).gap(12).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
       .child(`${list.length}${list.length !== all.length ? ` of ${all.length}` : ""} entries`)
-      .child(tab.query ? `query: ${tab.query}` : tab.source === "pods" ? `${pods.length} pod${pods.length === 1 ? "" : "s"}` : "")
+      .child(div().min_w(0).truncate().child(tab.source === "pods"
+        ? `${pods.length} pod${pods.length === 1 ? "" : "s"} · current containers`
+        : `${backendName(c?.logs)} · ${tab.query ?? ""}`))
       .child(picked.size ? div().text_color(t.accent).child(`${picked.size} picked`) : "click to pick · ⌘/Ctrl-click to add · Shift-click a range")
       .child(div().flex_1()).child(tab.loadedAt ? `updated ${clock(tab.loadedAt / 1000)}` : ""));
 }

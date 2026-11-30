@@ -288,7 +288,12 @@ where
     let mut notes = vec![];
     for (ep, r) in futures::future::join_all(checks).await {
         match r {
-            Ok(ep) if found.is_none() => found = Some(ep),
+            Ok(ep) if found.is_none() => {
+                // It answered only through a port-forward: say so, so later runs go straight there.
+                let forward =
+                    ep.forward || ep.service.as_deref().is_some_and(crate::forward::known);
+                found = Some(Endpoint { forward, ..ep });
+            }
             Ok(_) => {}
             Err(e) => notes.push(format!("{what}: {} doesn't answer: {e}", ep.describe())),
         }

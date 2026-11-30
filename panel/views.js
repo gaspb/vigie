@@ -1,12 +1,11 @@
 // The tabs' bodies: a cluster's overview, an app, a workload, logs, a query, an object, adding a cluster.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Input, TextView, Scrollbar, v_virtual_list } from "gpui-base";
-import { barChart, seriesCharts, fmt, tint, clock, grafanaUnit } from "./chart.js";
+import { v_flex, h_flex, Input, TextView, Scrollbar } from "gpui-base";
+import { barChart, lineChart, seriesCharts, fmt, tint, clock, grafanaUnit } from "./chart.js";
 import { askBar } from "./ask.js";
 
 export const RANGES = ["15m", "1h", "6h", "24h"];
-export const SINCE = ["5m", "15m", "1h", "6h"];
-const LOG_ROW = 20;
+export const SINCE = ["5m", "15m", "1h", "6h", "24h"];
 
 export function healthColor(t, h) {
   return { Healthy: t.ansi2, Synced: t.ansi2, Running: t.ansi2, Succeeded: t.ansi2, Completed: t.dim, Progressing: t.ansi4, Pending: t.ansi3,
@@ -388,6 +387,48 @@ export function objectBody(view, tab, t) {
       .child(copyable(`vigie-obj-text-${tab.id}`, text)));
 }
 
+const LABELS_LAST = ["alertname", "severity", "prometheus", "job", "endpoint", "service", "instance", "uid"];
+
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (!Number.isFinite(s)) return "";
+  return s >= 86400 ? `${Math.floor(s / 86400)}d` : s >= 3600 ? `${Math.floor(s / 3600)}h` : s >= 60 ? `${Math.floor(s / 60)}m` : `${Math.floor(s)}s`;
+}
+
+export function alertBody(view, tab, t) {
+  const live = view.liveAlert(tab);
+  if (live) { tab.instances = live.instances ?? tab.instances; tab.severity = live.severity ?? tab.severity; }
+  const resolved = Boolean(view.alerts) && !live;
+  const list = tab.instances ?? [];
+  const sevColor = ["critical", "error", "page"].includes(tab.severity) ? t.ansi1 : t.ansi3;
+  const instance = (x, i) => {
+    const l = x.labels ?? {}, a = x.annotations ?? {};
+    const text = a.description ?? a.message ?? "";
+    const labels = Object.entries(l).filter(([k]) => !LABELS_LAST.includes(k)).concat(Object.entries(l).filter(([k]) => LABELS_LAST.includes(k) && k !== "alertname"));
+    const runbook = a.runbook_url ?? a.runbook;
+    const target = view.labeled(tab.cluster, l);
+    const id = `vigie-alert-${tab.id}-${i}`;
+    return v_flex().mx(10).mt(10).p(10).gap(6).rounded(8).border_1().border_color(t.border)
+      .child(h_flex().gap(8).items_center().text_size(12)
+        .child(div().font_semibold().flex_1().min_w(0).truncate().child(a.summary ?? l.pod ?? l.instance ?? tab.alertname))
+        .when(Boolean(x.active_at), (e) => e.child(div().text_color(t.dim).flex_none().child(`for ${ago(x.active_at)}`)))
+        .when(x.value != null && x.value !== "", (e) => e.child(div().text_color(t.dim).flex_none().child(`value ${fmt.num(Number(x.value))}`))))
+      .when(Boolean(text) && text !== a.summary, (e) => e.child(div().text_size(12).text_color(t.muted).child(copyable(`${id}-d`, text))))
+      .child(h_flex().gap(4).flex_wrap().children(labels.map(([k, v]) => div().px(6).py(1).rounded(5).text_size(11).bg(t.raised)
+        .child(div().flex().child(div().text_color(t.dim).child(`${k}=`)).child(div().text_color(t.foreground).child(String(v)))))))
+      .child(h_flex().gap(6)
+        .when(Boolean(target), (e) => e.child(view.button(`${id}-open`, `Open ${target?.name}`, (cx) => target.open(cx), { t })))
+        .when(Boolean(runbook), (e) => e.child(view.button(`${id}-rb`, "Copy runbook link", (cx) => view.copy(runbook, "the runbook link", cx), { t })))
+        .child(view.button(`${id}-copy`, "Copy", (cx) => view.copy(JSON.stringify(x, null, 2), "the alert", cx), { t })));
+  };
+  return v_flex().size_full().min_h(0)
+    .child(toolbar(t, [div().font_semibold().child(tab.alertname), chip(t, tab.severity ?? "warning", sevColor),
+      div().text_size(11.5).text_color(t.dim).child(tab.ns ? `in ${tab.ns}` : "")],
+      [resolved ? chip(t, "resolved", t.ansi2) : div().text_size(11.5).text_color(t.dim).child(`${list.length} firing`)]))
+    .child(v_flex().id(`vigie-alert-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().pb(14)
+      .children(list.length ? list.map(instance) : [dimText(t, view.alerts ? "No details for this alert." : "Checking…")]));
+}
+
 /** `arn:aws:eks:eu-west-1:1:cluster/prod-main` → prod-main; `gke_acme_europe-west1_stg` → stg. */
 export function shortName(context) {
   if (context.includes("cluster/")) return context.split("cluster/").pop();
@@ -447,37 +488,46 @@ export function dashboardsBody(view, tab, t) {
       ], (cx) => view.openDashboard(tab.cluster, x, null, cx))))));
 }
 
-function panelCard(id, p, t) {
+const PANEL_ROW = 236;
+
+function panelCard(id, meta, p, t, width) {
+  const title = meta.title || "untitled";
+  const card = v_flex().id(id).w(width).flex_none().h(PANEL_ROW - 12).p(10).gap(6).rounded(8).border_1().border_color(t.border).overflow_hidden();
+  if (!p) return card.child(div().text_size(12).font_semibold().truncate().child(title)).child(div().text_size(11).text_color(t.dim).child("loading…"));
   const format = grafanaUnit(p.unit, p.title);
-  const big = ["stat", "gauge", "bargauge", "singlestat"].includes(p.kind);
-  const palette = [t.accent, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi4];
-  const card = v_flex().id(id).flex_1().min_w(0).p(10).gap(8).rounded(8).border_1().border_color(t.border)
-    .child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(p.title || "untitled"))
-      .when(p.more > 0, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(`+${p.more} more`))));
-  if (p.error) return card.child(div().text_size(11).text_color(t.ansi1).child(p.error));
-  if (!p.series.length) return card.child(div().text_size(11).text_color(t.dim).child("no data"));
-  if (big) {
-    return card.child(h_flex().gap(16).flex_wrap().children(p.series.slice(0, 4).map((s, i) => v_flex().min_w(0)
-      .child(div().text_size(20).font_semibold().text_color(palette[i % palette.length]).child(format(s.points.at(-1)?.[1])))
-      .child(div().text_size(10.5).text_color(t.dim).truncate().child(s.name)))));
+  if (p.error) return card.child(div().text_size(12).font_semibold().truncate().child(title)).child(div().text_size(11).text_color(t.ansi1).child(p.error));
+  if (["stat", "gauge", "bargauge", "singlestat"].includes(p.kind) && p.series.length) {
+    const palette = [t.accent, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi4];
+    return card.child(div().text_size(12).font_semibold().truncate().child(title))
+      .child(h_flex().gap(16).flex_wrap().children(p.series.slice(0, 4).map((s, i) => v_flex().min_w(0)
+        .child(div().text_size(22).font_semibold().text_color(palette[i % palette.length]).child(format(s.points.at(-1)?.[1])))
+        .child(div().text_size(10.5).text_color(t.dim).truncate().child(s.name)))));
   }
-  return card.children(p.series.slice(0, 4).map((s, i) => barChart(`${id}-${i}`, s.points, { t, title: s.name, format, height: 34, color: palette[i % palette.length], bare: true })));
+  return card.child(lineChart(`${id}-c`, p.series, { t, title, format, height: 110, bare: true, more: p.more }));
 }
 
+/** A dashboard: its layout at once, each panel's data as it comes into view. */
 export function dashboardBody(view, tab, t) {
-  const d = tab.data, ctx = tab.ctx;
+  const ctx = tab.ctx;
   const about = ctx ? `${ctx.kind ? `${ctx.kind} ${ctx.name} · ` : ""}${ctx.namespace ?? ""}` : "every namespace";
-  const panels = d?.panels ?? [];
+  const panels = tab.layout ?? [];
   const rows = [];
   for (let i = 0; i < panels.length; i += 2) rows.push(panels.slice(i, i + 2));
+  // Cards are drawn with paths, so a whole dashboard is cheap to draw; its panels load top first.
+  const width = Math.max(320, tab.width ?? 900), card = Math.floor((width - 24 - 10 - 12) / 2);
+  tab.wanted = panels.map((m) => m.index);
+  const list = v_flex().id(`vigie-db-${tab.id}`).size_full().overflow_y_scroll().gap(10).pb(12)
+    .children(rows.map((pair, r) => h_flex().id(`vigie-db-row-${tab.id}-${r}`).px(12).gap(10).items_start()
+      .children(pair.map((m) => panelCard(`vigie-db-${tab.id}-${m.index}`, m, tab.data?.[m.index], t, card)))));
   return v_flex().size_full().min_h(0)
     .child(toolbar(t, [div().font_semibold().truncate().child(tab.title), div().text_size(11.5).text_color(t.dim).child(about)], [
+      div().text_size(11).text_color(t.dim).child(panels.length ? `${Object.keys(tab.data ?? {}).length}/${panels.length} panels` : ""),
       seg(`vigie-db-range-${tab.id}`, t, RANGES, tab.range, (r, cx) => { tab.range = r; view.loadDashboard(tab, cx); }),
       view.button(`vigie-db-reload-${tab.id}`, "↻", (cx) => view.loadDashboard(tab, cx), { t }),
     ]))
-    .child(v_flex().id(`vigie-db-body-${tab.id}`).flex_1().min_h(0).overflow_y_scroll().p(12).gap(10)
-      .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-db-err-${tab.id}`, tab.error)))
-      .when(!d && !tab.error, (e) => e.child(dimText(t, "Running its queries…")))
-      .children(rows.map((pair, r) => h_flex().gap(10).items_start().children(pair.map((p, k) => panelCard(`vigie-db-${tab.id}-${r * 2 + k}`, p, t)))
-        .when(pair.length === 1, (e) => e.child(div().flex_1())))));
+    .when(Boolean(tab.error), (e) => e.child(errorBox(view, t, `vigie-db-err-${tab.id}`, tab.error)))
+    .when(!tab.layout && !tab.error, (e) => e.child(dimText(t, "Reading the dashboard…")))
+    .when(rows.length > 0, (e) => e.child(div().id(`vigie-db-area-${tab.id}`).flex_1().min_h(0).pt(12).relative()
+      .on_size_change((size, cx) => { if (Math.abs((tab.width ?? 0) - size.width) > 2) { tab.width = size.width; cx.notify(); } })
+      .child(list).child(Scrollbar.vertical(`vigie-db-${tab.id}`).absolute().inset_0())));
 }

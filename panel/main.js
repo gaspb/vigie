@@ -10,11 +10,11 @@ import { openAsk, closeAsk, sendAsk, nextTarget, shortKind } from "./ask.js";
 import { logsBody, visibleEntries } from "./logs.js";
 import { checkAlerts, statusBody, alertsBody, statusInLayout } from "./alerts.js";
 import { prefs, toggleIn, setSection, toggleView } from "./prefs.js";
-import { overviewBody, appBody, workloadBody, queryBody, objectBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
+import { overviewBody, appBody, workloadBody, queryBody, objectBody, alertBody, addBody, helpBody, dashboardsBody, dashboardBody, healthColor, stageColor, copyable, shortName } from "./views.js";
 
 const TREE_ROW = 26;
 // Views that open in place of the one shown (a breadcrumb leads back); the others get a tab.
-const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard"];
+const BROWSE = ["overview", "app", "workload", "logs", "object", "dashboards", "dashboard", "alert"];
 const SEP = "\u0001";
 const enc = encodeURIComponent;
 
@@ -57,6 +57,7 @@ export default class Vigie extends View {
     cx.timer.every(15000, (cx) => this.load(cx, true));
     cx.timer.every(10000, (cx) => this.refreshActive(cx));
     cx.timer.every(4000, (cx) => { const t = this.activeTab(); if (t?.kind === "logs" && t.follow && !t.loading) this.loadLogs(t, cx, true); });
+    cx.timer.every(250, (cx) => this.pumpDashboard(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -210,12 +211,11 @@ export default class Vigie extends View {
     const cur = this.activeTab(), fresh = this.newTabWanted();
     if (cur && same(cur)) return null;
     if (fresh || !cur || !BROWSE.includes(cur.kind)) return this.existing(same, cx) ? null : this.addTab(spec, cx);
-    const trail = [...(cur.trail ?? []), this.snapshot(cur)].slice(-12);
-    const id = cur.id;
-    Object.keys(cur).forEach((k) => delete cur[k]);
-    Object.assign(cur, spec, { id, trail });
+    // A new object in the same tab: answers still on their way for the old view land in the old one.
+    const next = { ...spec, id: cur.id, trail: [...(cur.trail ?? []), this.snapshot(cur)].slice(-12) };
+    this.tabs[this.tabs.indexOf(cur)] = next;
     cx.notify();
-    return cur;
+    return next;
   }
 
   snapshot(tab) {
@@ -227,9 +227,8 @@ export default class Vigie extends View {
   back(tab, index, cx) {
     const target = tab.trail?.[index];
     if (!target) return;
-    const trail = tab.trail.slice(0, index), id = tab.id;
-    Object.keys(tab).forEach((k) => delete tab[k]);
-    Object.assign(tab, target, { id, trail });
+    tab = Object.assign({}, target, { id: tab.id, trail: tab.trail.slice(0, index) });
+    this.tabs[this.tabs.findIndex((x) => x.id === tab.id)] = tab;
     if (tab.kind === "app") this.loadApp(tab, cx, true);
     else if (tab.kind === "workload") this.loadWorkload(tab, cx);
     else if (tab.kind === "logs") this.loadLogs(tab, cx, true);
@@ -248,6 +247,7 @@ export default class Vigie extends View {
       case "logs": return { ...base, ...pick(["wkind", "ns", "name", "pod", "source", "since"]), grep: tab.grepInput?.value() || undefined };
       case "object": return { ...base, ...pick(["okind", "ns", "name", "group"]) };
       case "dashboard": return { ...base, ...pick(["dash", "ctx", "range"]) };
+      case "alert": return { ...base, ...pick(["ns", "alertname"]) };
       case "query": {
         const query = tab.inputState?.value() ?? "";
         return { ...base, ...pick(["lang", "range"]), query, title: query ? (query.length > 40 ? `${query.slice(0, 40)}…` : query) : tab.title };
@@ -286,6 +286,7 @@ export default class Vigie extends View {
       case "object": this.openObject(c, spec.group ?? "", spec.okind, spec.ns, spec.name, cx); break;
       case "dashboard": this.openDashboard(c, { id: spec.dash, title: spec.title }, spec.ctx ?? null, cx); break;
       case "query": this.openQuery(c, spec.lang, cx, spec.query); break;
+      case "alert": this.openAlert({ cluster: c, ns: spec.ns, alertname: spec.alertname }, cx); break;
       case "logs": {
         this.openLogs(c, spec.wkind, spec.ns, spec.name, spec.pod ?? null, cx);
         const tab = this.activeTab();
@@ -461,7 +462,7 @@ export default class Vigie extends View {
     if (!tab) return;
     tab.scroll = VirtualListScrollHandle.new();
     tab.wrapScroll = ScrollHandle.new();
-    tab.wrap = true;
+    tab.wrap = false;
     tab.grepInput = InputState.new({ placeholder: "Only lines with…" });
     tab.grepInput.on("submit", (_e, cx) => this.loadLogs(tab, cx));
     this.loadLogs(tab, cx);
@@ -470,7 +471,10 @@ export default class Vigie extends View {
   loadLogs(tab, cx, quiet = false) {
     tab.loading = true;
     const grep = tab.grepInput?.value() ?? "";
-    const q = `since=${tab.since}&tail=1000&grep=${enc(grep)}${tab.source === "backend" ? "&source=backend" : ""}${tab.pod && tab.wkind !== "Pod" ? `&pod=${enc(tab.pod)}` : ""}`;
+    if (tab.source !== "backend" && tab.since === "7d") tab.since = "24h";
+    // A filter searches further back: the pods' logs are read in full for it.
+    const tail = grep ? 10000 : 1000;
+    const q = `since=${tab.since}&tail=${tail}&grep=${enc(grep)}${tab.source === "backend" ? "&source=backend" : ""}${tab.pod && tab.wkind !== "Pod" ? `&pod=${enc(tab.pod)}` : ""}`;
     const path = tab.wkind === "Pod"
       ? `/clusters/${enc(tab.cluster)}/pods/${enc(tab.ns)}/${enc(tab.name)}/logs?${q}`
       : `/clusters/${enc(tab.cluster)}/workloads/${tab.wkind}/${enc(tab.ns)}/${enc(tab.name)}/logs?${q}`;
@@ -478,10 +482,30 @@ export default class Vigie extends View {
       try {
         const out = await call("GET", path);
         const atEnd = !tab.lines || (tab.follow && !tab.picked?.size);
-        tab.lines = out.lines; tab.query = out.query ?? null; tab.error = null; tab.loadedAt = Date.now();
+        tab.lines = out.lines; tab.query = out.query ?? null; tab.older = Boolean(out.older); tab.error = null; tab.loadedAt = Date.now();
         if (atEnd && tab.lines.length) this.followEnd(tab);
       } catch (e) { if (!quiet || !tab.lines) tab.error = String(e.message ?? e); }
       finally { tab.loading = false; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  /** History before the oldest line shown (the log backend): prepended; following stops so it stays. */
+  loadOlder(tab, cx) {
+    if (tab.loadingOlder || !tab.lines?.length) return;
+    tab.loadingOlder = true;
+    tab.follow = false;
+    const grep = tab.grepInput?.value() ?? "";
+    const before = tab.lines[0].ts;
+    cx.spawn(async (cx) => {
+      try {
+        const out = await call("GET", `/clusters/${enc(tab.cluster)}/workloads/${tab.wkind}/${enc(tab.ns)}/${enc(tab.name)}/logs?source=backend&since=${tab.since}&tail=1000&grep=${enc(grep)}&before=${enc(before)}`);
+        const shown = visibleEntries(tab).length;
+        tab.lines = [...out.lines, ...tab.lines];
+        tab.older = Boolean(out.older) && out.lines.length > 0;
+        tab.wrapScroll.scroll_to_item(visibleEntries(tab).length - shown);
+      } catch (e) { this.flash(String(e.message ?? e), cx); }
+      finally { tab.loadingOlder = false; cx.notify(); }
     });
     cx.notify();
   }
@@ -490,8 +514,7 @@ export default class Vigie extends View {
   followEnd(tab) {
     const n = visibleEntries(tab).length;
     if (!n) return;
-    if (tab.wrap) tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
-    else tab.scroll.scroll_to_bottom();
+    tab.wrapScroll.scroll_to_item(Math.min(n, 1000) - 1);
   }
 
   openQuery(cluster, lang, cx, query) {
@@ -553,25 +576,83 @@ export default class Vigie extends View {
     this.loadDashboard(tab, cx);
   }
 
+  /** The dashboard's layout; its panels then load as they come into view (pumpDashboard). */
   loadDashboard(tab, cx) {
-    tab.loading = true;
+    tab.data = {};
+    tab.inflight = new Set();
+    tab.gen = (tab.gen ?? 0) + 1;
+    tab.scroll ??= VirtualListScrollHandle.new();
+    if (tab.layout) { cx.notify(); return; }
     cx.spawn(async (cx) => {
       try {
-        tab.data = await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, range: tab.range, ...(tab.ctx ?? {}) });
+        tab.layout = (await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, layout: true })).panels;
         tab.error = null;
       } catch (e) { tab.error = String(e.message ?? e); }
-      finally { tab.loading = false; cx.notify(); }
+      cx.notify();
     });
     cx.notify();
   }
 
-  /** What an alert points at: an app, a workload, or the cluster for a Prometheus alert. */
+  /** Fetches the panels on screen that aren't loaded, four at a time. */
+  pumpDashboard(cx) {
+    const tab = this.activeTab();
+    if (tab?.kind !== "dashboard" || !tab.layout || !tab.wanted) return;
+    const gen = tab.gen;
+    const missing = tab.wanted.filter((i) => !(i in tab.data) && !tab.inflight.has(i)).slice(0, Math.max(0, 4 - tab.inflight.size));
+    if (!missing.length) return;
+    for (const i of missing) tab.inflight.add(i);
+    cx.spawn(async (cx) => {
+      try {
+        const out = await call("POST", `/clusters/${enc(tab.cluster)}/dashboards/render`, { id: tab.dash, range: tab.range, panels: missing, ...(tab.ctx ?? {}) });
+        if (tab.gen === gen) for (const p of out.panels) tab.data[p.index] = p;
+      } catch (e) {
+        if (tab.gen === gen) for (const i of missing) tab.data[i] = { index: i, error: String(e.message ?? e), series: [] };
+      } finally {
+        for (const i of missing) tab.inflight.delete(i);
+        cx.notify();
+      }
+    });
+  }
+
+
+  /** What an alert points at: an app, a workload, or the alert itself for a Prometheus alert. */
   openTarget(x, cx) {
     const s = this.state(x.cluster);
     if (!s.open) this.toggleCluster(x.cluster, cx);
     if (x.kind === "app") this.openApp(x.cluster, x.ns, x.name, cx);
     else if (x.kind === "workload") this.openWorkload(x.cluster, x.wkind, x.ns, x.name, cx);
+    else if (x.kind === "alert" && x.alertname) this.openAlert(x, cx);
     else this.openOverview(x.cluster, cx);
+  }
+
+  /** A Prometheus alert: what fires, since when, its labels; `x` as the engine's target. */
+  openAlert(x, cx) {
+    const ns = x.ns ?? "";
+    this.show({ kind: "alert", cluster: x.cluster, ns, alertname: x.alertname, severity: x.severity, instances: x.instances ?? null, title: x.alertname },
+      (t) => t.kind === "alert" && t.cluster === x.cluster && t.ns === ns && t.alertname === x.alertname, cx);
+    if (!this.alerts) checkAlerts(this, cx);
+  }
+
+  /** The alert as the last check saw it, or null once it stopped firing. */
+  liveAlert(tab) {
+    return this.alerts?.alerts?.find((a) => a.cluster === tab.cluster && a.target?.kind === "alert"
+      && a.target.alertname === tab.alertname && (a.target.ns ?? "") === tab.ns)?.target ?? null;
+  }
+
+  /** What an alert's labels name, `{name, open(cx)}`: a workload, else a pod; null for neither. */
+  labeled(cluster, l) {
+    const ns = l.namespace ?? l.exported_namespace;
+    if (!ns) return null;
+    const kinds = { deployment: "Deployment", statefulset: "StatefulSet", daemonset: "DaemonSet", cronjob: "CronJob" };
+    const workload = (kind, name) => ({ name, open: (cx) => this.openWorkload(cluster, kind, ns, name, cx) });
+    for (const [k, kind] of Object.entries(kinds)) if (l[k]) return workload(kind, l[k]);
+    const rk = l.resource_kind, rn = l.resource_name;
+    if (rk === "ReplicaSet" && rn) return workload("Deployment", rn.replace(/-[a-z0-9]+$/, ""));
+    if (Object.values(kinds).includes(rk) && rn) return workload(rk, rn);
+    const pod = rk === "Pod" ? rn : l.pod;
+    if (!pod) return null;
+    const owner = l.owner_kind && l.owner_name ? `${l.owner_kind}/${l.owner_name}` : null;
+    return { name: pod, open: (cx) => this.openPod(cluster, { namespace: ns, name: pod, owner }, cx) };
   }
 
   openAlerts(cx) {
@@ -1072,6 +1153,7 @@ export default class Vigie extends View {
             .when(tab?.kind === "logs", (e) => e.child(logsBody(this, tab, t)))
             .when(tab?.kind === "query", (e) => e.child(queryBody(this, tab, t)))
             .when(tab?.kind === "object", (e) => e.child(objectBody(this, tab, t)))
+            .when(tab?.kind === "alert", (e) => e.child(alertBody(this, tab, t)))
             .when(tab?.kind === "add", (e) => e.child(addBody(this, tab, t)))
             .when(tab?.kind === "help", (e) => e.child(helpBody(this, t)))
             .when(tab?.kind === "dashboards", (e) => e.child(dashboardsBody(this, tab, t)))

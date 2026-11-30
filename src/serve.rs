@@ -42,6 +42,7 @@ struct Engine {
     notes: Mutex<HashMap<String, Vec<String>>>,
     /// The last alerts check per repo folder: the panel and the status item share it.
     alerts: tokio::sync::Mutex<HashMap<String, (Instant, Value)>>,
+    dashboards: dashboards::Cache,
     clients: tokio::sync::Mutex<HashMap<String, (String, kube::Client)>>,
     last: Mutex<Instant>,
     stop: tokio::sync::Notify,
@@ -438,7 +439,11 @@ fn log_opts(q: &HashMap<String, String>) -> Result<workloads::LogOpts, Fail> {
             .map(|s| k::parse_duration(s))
             .transpose()
             .map_err(|e| bad(e.to_string()))?,
-        tail: q.get("tail").and_then(|t| t.parse().ok()).unwrap_or(300),
+        tail: q
+            .get("tail")
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(300)
+            .clamp(1, 10_000),
         previous: q.get("previous").is_some_and(|p| p == "true"),
         container: q.get("container").cloned().filter(|c| !c.is_empty()),
         grep: q.get("grep").cloned(),
@@ -463,16 +468,19 @@ async fn workload_logs(
             pod_re: obs::pod_regex(&kind, &w),
         };
         let query = obs::workload_log_query(ep, &sel, o.grep.as_deref());
+        let before = q.get("before").and_then(|b| b.parse::<i128>().ok());
         let lines = obs::logs(
             &client,
             ep,
             &query,
             o.since.unwrap_or(3600),
             o.tail as usize,
+            before,
         )
         .await?;
+        let older = lines.len() >= o.tail as usize;
         return Ok(Json(
-            json!({ "source": ep.kind, "query": query, "lines": lines.into_iter().rev().map(|l| json!({
+            json!({ "source": ep.kind, "query": query, "older": older, "lines": lines.into_iter().rev().map(|l| json!({
             "ts": l.ts.to_string(), "pod": l.labels.get("pod").or(l.labels.get("kubernetes.pod_name")), "line": l.line,
         })).collect::<Vec<_>>() }),
         ));
@@ -561,7 +569,7 @@ async fn logql(State(e): State<Shared>, Path(name): Path<String>, Json(r): Json<
         .map_err(|e| bad(e.to_string()))?
         .unwrap_or(3600);
     Ok(Json(
-        json!({ "kind": ep.kind, "lines": obs::logs(&client, ep, &r.query, range, r.limit.unwrap_or(500)).await? }),
+        json!({ "kind": ep.kind, "lines": obs::logs(&client, ep, &r.query, range, r.limit.unwrap_or(500), None).await? }),
     ))
 }
 
@@ -617,9 +625,12 @@ async fn object(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
     Ok(Json(o))
 }
 
-async fn list_dashboards(State(e): State<Shared>, Path(name): Path<String>) -> R {
+async fn list_dashboards(State(e): State<Shared>, Path(name): Path<String>, q: Q) -> R {
     let (_, client) = e.cluster(&name).await?;
-    let all = dashboards::list(&client).await?;
+    let all = e
+        .dashboards
+        .get(&name, &client, q.contains_key("fresh"))
+        .await?;
     Ok(Json(
         json!({ "dashboards": all.iter().map(dashboards::summary).collect::<Vec<_>>() }),
     ))
@@ -632,6 +643,10 @@ struct RenderReq {
     kind: Option<String>,
     name: Option<String>,
     range: Option<String>,
+    /// Only these panels (by index); with `layout`, none: just what to lay out.
+    panels: Option<Vec<usize>>,
+    #[serde(default)]
+    layout: bool,
 }
 
 async fn render_dashboard(
@@ -640,11 +655,15 @@ async fn render_dashboard(
     Json(r): Json<RenderReq>,
 ) -> R {
     let (c, client) = e.cluster(&name).await?;
+    let all = e.dashboards.get(&name, &client, false).await?;
+    let d = dashboards::find(&all, &r.id)?;
+    if r.layout {
+        return Ok(Json(dashboards::layout(d)));
+    }
     let ep = c
         .metrics
         .as_ref()
         .ok_or_else(|| bad("no metrics backend found in this cluster"))?;
-    let d = dashboards::load(&client, &r.id).await?;
     let range = r
         .range
         .as_deref()
@@ -655,7 +674,7 @@ async fn render_dashboard(
     let workload = r.kind.as_deref().zip(r.name.as_deref());
     let vars = dashboards::context(r.namespace.as_deref(), workload);
     Ok(Json(
-        dashboards::render(&client, ep, &d, &vars, range).await,
+        dashboards::render(&client, ep, d, &vars, range, r.panels.as_deref()).await,
     ))
 }
 
@@ -740,6 +759,7 @@ pub fn run() -> Result<()> {
             discovering: Default::default(),
             notes: Default::default(),
             alerts: Default::default(),
+            dashboards: Default::default(),
             clients: Default::default(),
             last: Mutex::new(Instant::now()),
             stop: tokio::sync::Notify::new(),

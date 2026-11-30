@@ -389,42 +389,84 @@ fn legend(format: Option<&str>, labels: &serde_json::Map<String, Value>) -> Stri
 const MAX_SERIES: usize = 8;
 
 /// Every panel's queries run, its series named by the legend format.
+/// One panel's queries run, its series named by their legend format.
+async fn panel(
+    client: &kube::Client,
+    ep: &Endpoint,
+    d: &Dashboard,
+    index: usize,
+    vars: &HashMap<String, Value>,
+    range: i64,
+    step: i64,
+) -> Value {
+    let Some(p) = d.panels.get(index) else {
+        return json!({ "index": index, "error": "no such panel" });
+    };
+    let jobs = p.queries.iter().map(|q| async move {
+        let expr = expand(&q.expr, d, vars, range, step);
+        (
+            q,
+            obs::range(client, ep, &expr, range, Some(step)).await,
+            expr,
+        )
+    });
+    let mut series = vec![];
+    let mut errors = vec![];
+    let mut exprs = vec![];
+    for (q, r, expr) in futures::future::join_all(jobs).await {
+        match r {
+            Ok(list) => series.extend(list.into_iter().map(|s| {
+                let name = legend(q.legend.as_deref(), &s.labels);
+                let name = match &q.column {
+                    Some(c) if p.queries.len() > 1 => format!("{c} · {name}"),
+                    _ => name,
+                };
+                json!({ "name": name, "points": s.points })
+            })),
+            Err(e) => errors.push(e.to_string()),
+        }
+        exprs.push(expr);
+    }
+    let total = series.len();
+    series.truncate(MAX_SERIES);
+    json!({
+        "index": index, "title": p.title, "kind": p.kind, "unit": p.unit, "queries": exprs,
+        "series": series, "more": total.saturating_sub(MAX_SERIES),
+        "error": if series.is_empty() { errors.first().cloned() } else { None },
+    })
+}
+
+/// The dashboard's panels without running them: what to lay out before the data comes.
+pub fn layout(d: &Dashboard) -> Value {
+    let panels: Vec<Value> = d
+        .panels
+        .iter()
+        .enumerate()
+        .map(|(index, p)| json!({ "index": index, "title": p.title, "kind": p.kind, "unit": p.unit }))
+        .collect();
+    json!({ "id": d.id, "title": d.title, "scope": d.scope, "panels": panels })
+}
+
+/// These panels (all when `only` is None) with their data.
 pub async fn render(
     client: &kube::Client,
     ep: &Endpoint,
     d: &Dashboard,
     vars: &HashMap<String, Value>,
     range: i64,
+    only: Option<&[usize]>,
 ) -> Value {
     let step = obs::step_for(range);
-    let jobs = d.panels.iter().map(|p| async move {
-        let mut series = vec![];
-        let mut errors = vec![];
-        let mut exprs = vec![];
-        for q in &p.queries {
-            let expr = expand(&q.expr, d, vars, range, step);
-            match obs::range(client, ep, &expr, range, Some(step)).await {
-                Ok(list) => series.extend(list.into_iter().map(|s| {
-                    let name = legend(q.legend.as_deref(), &s.labels);
-                    let name = match &q.column {
-                        Some(c) if p.queries.len() > 1 => format!("{c} · {name}"),
-                        _ => name,
-                    };
-                    json!({ "name": name, "points": s.points })
-                })),
-                Err(e) => errors.push(e.to_string()),
-            }
-            exprs.push(expr);
-        }
-        let total = series.len();
-        series.truncate(MAX_SERIES);
-        json!({
-            "title": p.title, "kind": p.kind, "unit": p.unit, "queries": exprs,
-            "series": series, "more": total.saturating_sub(MAX_SERIES),
-            "error": if series.is_empty() { errors.first().cloned() } else { None },
-        })
-    });
-    let panels = futures::future::join_all(jobs).await;
+    let indices: Vec<usize> = match only {
+        Some(list) => list.to_vec(),
+        None => (0..d.panels.len()).collect(),
+    };
+    let panels = futures::future::join_all(
+        indices
+            .into_iter()
+            .map(|i| panel(client, ep, d, i, vars, range, step)),
+    )
+    .await;
     json!({ "id": d.id, "title": d.title, "scope": d.scope, "range": range, "panels": panels })
 }
 
@@ -448,6 +490,35 @@ pub fn summary(d: &Dashboard) -> Value {
 pub async fn load(client: &kube::Client, wanted: &str) -> Result<Dashboard> {
     let all = list(client).await?;
     find(&all, wanted).cloned().context("dashboard")
+}
+
+type Parsed = (std::time::Instant, std::sync::Arc<Vec<Dashboard>>);
+
+/// The cluster's dashboards, parsed at most once a minute.
+#[derive(Default)]
+pub struct Cache(tokio::sync::Mutex<HashMap<String, Parsed>>);
+
+impl Cache {
+    pub async fn get(
+        &self,
+        cluster: &str,
+        client: &kube::Client,
+        fresh: bool,
+    ) -> Result<std::sync::Arc<Vec<Dashboard>>> {
+        let mut m = self.0.lock().await;
+        if !fresh
+            && let Some((at, all)) = m.get(cluster)
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return Ok(all.clone());
+        }
+        let all = std::sync::Arc::new(list(client).await?);
+        m.insert(
+            cluster.to_string(),
+            (std::time::Instant::now(), all.clone()),
+        );
+        Ok(all)
+    }
 }
 
 #[cfg(test)]
