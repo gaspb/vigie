@@ -156,6 +156,25 @@ fn panels(list: &Value, out: &mut Vec<Panel>, every: bool) {
             })
             .collect();
         if queries.is_empty() {
+            // Not drawn here, but said: a dashboard shouldn't look shorter than in Grafana.
+            let targets = p["targets"].as_array().map_or(&[][..], Vec::as_slice);
+            let note = if !every && !targets.is_empty() && targets.iter().all(loki) {
+                "*A Loki query: drawn once Grafana is connected (`vigie grafana-connect`).*".into()
+            } else {
+                format!(
+                    "*A `{}` panel: shown in Grafana only.*",
+                    s(&p["type"]).unwrap_or_else(|| "custom".into())
+                )
+            };
+            out.push(Panel {
+                title: s(&p["title"]).unwrap_or_default(),
+                kind: "text".into(),
+                unit: None,
+                queries: vec![],
+                datasource: Value::Null,
+                content: Some(note),
+                mode: None,
+            });
             continue;
         }
         out.push(Panel {
@@ -680,9 +699,10 @@ mod tests {
         assert_eq!(d.scope, "workload");
         assert_eq!(
             d.panels.len(),
-            2,
-            "rows unfold; text and Loki panels are left out"
+            3,
+            "rows unfold; an empty text panel is left out; the Loki one is said, not drawn"
         );
+        assert!(d.panels[2].content.as_deref().unwrap().contains("Loki"));
         assert_eq!(d.panels[1].unit.as_deref(), Some("bytes"));
         assert_eq!(
             d.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),

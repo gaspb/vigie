@@ -3,7 +3,7 @@
 // Open it as a tab: tab.new {mod: "vigie", name: "Clusters"}.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, TextareaState, Input, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list, h_resizable, resizable_panel } from "gpui-base";
-import { spaces, focused, theme, settings, props, nextCommand, run } from "herdr";
+import { spaces, focused, theme, settings, props, nextCommand, run, exec } from "herdr";
 import { call, missing, INSTALL } from "./api.js";
 import { openMenu, menuLayer, menuKey } from "./menu.js";
 import { openAsk, closeAsk, sendAsk, nextTarget, shortKind, draft, clearDraft } from "./ask.js";
@@ -1132,14 +1132,33 @@ export default class Vigie extends View {
         .child(Scrollbar.vertical("vigie-tree").absolute().inset_0())));
   }
 
-  /** A newer vigie is out: one click updates it (the panel and the engine follow). */
+  /** A newer vigie is out: one click updates it here (the panel and the engine follow). */
   updateBar(t) {
     const link = (id, label, click) => div().id(id).px(6).py(2).rounded(5).text_size(12).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => click(cx)).child(label);
-    return h_flex().mx(8).mb(6).px(10).py(5).gap(6).items_center().rounded(7).bg(t.raised).text_size(12)
-      .child(div().flex_1().min_w(0).truncate().child(`vigie ${this.update} is out`))
-      .child(link("vigie-update", "Update", () => run("terminal.open", { argv: ["vigie", "update"], folder: this.folder(), place: "right", name: "vigie update" })))
-      .child(link("vigie-update-later", "Later", (cx) => { this.dismissedUpdate = this.update; cx.notify(); }));
+    const u = this.updating;
+    return v_flex().mx(8).mb(6).px(10).py(5).gap(4).rounded(7).bg(t.raised).text_size(12)
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_color(u?.error ? t.ansi1 : t.foreground)
+          .child(u?.error ? `updating to ${this.update} failed` : u ? `updating to ${this.update}…` : `vigie ${this.update} is out`))
+        .when(!u || u.error, (e) => e.child(link("vigie-update", u?.error ? "Retry" : "Update", (cx) => this.runUpdate(cx))))
+        .when(!u, (e) => e.child(link("vigie-update-later", "Later", (cx) => { this.dismissedUpdate = this.update; cx.notify(); }))))
+      .when(Boolean(u?.error), (e) => e.child(copyable("vigie-update-error", u.error)));
+  }
+
+  /** `vigie update` run from here: the installer's updater (or cargo), then the engine restarts and
+   *  herdr reloads this panel. */
+  runUpdate(cx) {
+    this.updating = {};
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await exec("vigie", ["update"], { timeout: 600000 }).catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
+      const out = `${r.stderr ?? ""}\n${r.stdout ?? ""}`.trim();
+      this.updating = r.code === 0 ? null : { error: out.split("\n").slice(-6).join("\n") || `vigie update exited with ${r.code}` };
+      if (r.code === 0) this.update = null;
+      cx.notify();
+      if (r.code === 0) this.load(cx, true);
+    });
   }
 
   tabStrip(t) {

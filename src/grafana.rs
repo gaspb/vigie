@@ -325,18 +325,17 @@ pub async fn admin_login(client: &kube::Client, ep: &Endpoint) -> Result<(String
     Ok((user, pass))
 }
 
-/// The `vigie` Viewer service account (made once) and a new token for it, with the admin login.
-pub async fn make_token(
+/// The "vigie" service account's id (made when `create` and it's missing).
+async fn service_account(
     client: &kube::Client,
     ep: &Endpoint,
-    user: &str,
-    pass: &str,
-) -> Result<String> {
-    let admin = Auth::Basic(user, pass);
+    admin: &Auth<'_>,
+    create: bool,
+) -> Result<Option<i64>> {
     let found = call(
         client,
         ep,
-        &admin,
+        admin,
         http::Method::GET,
         "/api/serviceaccounts/search?query=vigie&perpage=50",
         None,
@@ -348,26 +347,86 @@ pub async fn make_token(
         .flatten()
         .find(|a| a["name"] == "vigie")
         .and_then(|a| a["id"].as_i64());
-    let id = match existing {
-        Some(id) => id,
-        None => call(
-            client,
-            ep,
-            &admin,
-            http::Method::POST,
-            "/api/serviceaccounts",
-            Some(&json!({ "name": "vigie", "role": "Viewer", "isDisabled": false })),
-        )
-        .await?["id"]
-            .as_i64()
-            .context("Grafana made the service account but gave no id")?,
-    };
-    let host = std::fs::read_to_string("/etc/hostname")
+    if existing.is_some() || !create {
+        return Ok(existing);
+    }
+    let made = call(
+        client,
+        ep,
+        admin,
+        http::Method::POST,
+        "/api/serviceaccounts",
+        Some(&json!({ "name": "vigie", "role": "Viewer", "isDisabled": false })),
+    )
+    .await?;
+    Ok(Some(made["id"].as_i64().context(
+        "Grafana made the service account but gave no id",
+    )?))
+}
+
+fn host() -> String {
+    std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "vigie".into());
-    let name = format!("{host}-{}", crate::kube::now());
+        .unwrap_or_else(|| "vigie".into())
+}
+
+/// Tokens this machine made for this cluster: `<host>-<cluster>-<time>`.
+fn ours(name: &str, host: &str, cluster: &str) -> bool {
+    name.strip_prefix(host)
+        .and_then(|r| r.strip_prefix('-'))
+        .and_then(|r| r.strip_prefix(cluster))
+        .and_then(|r| r.strip_prefix('-'))
+        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deletes the tokens this machine made for this cluster; how many.
+async fn drop_ours(
+    client: &kube::Client,
+    ep: &Endpoint,
+    admin: &Auth<'_>,
+    id: i64,
+    cluster: &str,
+) -> Result<usize> {
+    let path = format!("/api/serviceaccounts/{id}/tokens");
+    let list = call(client, ep, admin, http::Method::GET, &path, None).await?;
+    let host = host();
+    let mut n = 0;
+    for t in list.as_array().into_iter().flatten() {
+        if let (Some(name), Some(tid)) = (t["name"].as_str(), t["id"].as_i64())
+            && ours(name, &host, cluster)
+        {
+            call(
+                client,
+                ep,
+                admin,
+                http::Method::DELETE,
+                &format!("{path}/{tid}"),
+                None,
+            )
+            .await?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// A new Viewer token for `cluster` (the "vigie" service account made if needed); the ones this
+/// machine made before for it are deleted, so reconnecting doesn't pile them up.
+pub async fn make_token(
+    client: &kube::Client,
+    ep: &Endpoint,
+    cluster: &str,
+    user: &str,
+    pass: &str,
+) -> Result<String> {
+    let admin = Auth::Basic(user, pass);
+    let id = service_account(client, ep, &admin, true)
+        .await?
+        .context("no service account")?;
+    let _ = drop_ours(client, ep, &admin, id, cluster).await;
+    let name = format!("{}-{cluster}-{}", host(), crate::kube::now());
     let made = call(
         client,
         ep,
@@ -383,10 +442,21 @@ pub async fn make_token(
         .context("Grafana gave no token")
 }
 
-/// A token made with the admin login read from the cluster (the CLI asks for it when this fails).
-pub async fn connect_auto(client: &kube::Client, ep: &Endpoint) -> Result<String> {
+/// Revokes in Grafana the tokens this machine made for `cluster`, with the admin login read from
+/// the cluster; how many (the service account stays: other machines may use it).
+pub async fn revoke(client: &kube::Client, ep: &Endpoint, cluster: &str) -> Result<usize> {
     let (user, pass) = admin_login(client, ep).await?;
-    make_token(client, ep, &user, &pass).await
+    let admin = Auth::Basic(&user, &pass);
+    match service_account(client, ep, &admin, false).await? {
+        Some(id) => drop_ours(client, ep, &admin, id, cluster).await,
+        None => Ok(0),
+    }
+}
+
+/// A token made with the admin login read from the cluster (the CLI asks for it when this fails).
+pub async fn connect_auto(client: &kube::Client, ep: &Endpoint, cluster: &str) -> Result<String> {
+    let (user, pass) = admin_login(client, ep).await?;
+    make_token(client, ep, cluster, &user, &pass).await
 }
 
 /// After discovery: Grafana found and not connected, on a cluster that isn't prod, connected at
@@ -406,7 +476,7 @@ pub async fn auto_connect(
         return;
     }
     let made = async {
-        let t = connect_auto(client, ep).await?;
+        let t = connect_auto(client, ep, name).await?;
         check(client, ep, &t).await?;
         save_token(name, &t)?;
         anyhow::Ok(())
@@ -1036,6 +1106,17 @@ pub async fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_this_machine_made() {
+        assert!(ours("box-md-stg-1764600000", "box", "md-stg"));
+        assert!(!ours("box-1764600000", "box", "md-stg"));
+        assert!(!ours("box-md-stg-t-1764600000", "box", "md-stg"));
+        assert!(!ours("box-other-1764600000", "box", "md-stg"));
+        assert!(!ours("laptop-md-stg-1764600000", "box", "md-stg"));
+        assert!(!ours("box-md-stg-", "box", "md-stg"));
+        assert!(!ours("boxer-1764600000", "box", "md-stg"));
+    }
 
     #[test]
     fn base64() {

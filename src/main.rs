@@ -383,6 +383,31 @@ fn health_mark(s: &str) -> &'static str {
     }
 }
 
+/// Revokes in Grafana the tokens this machine made for the cluster, when it can (best effort,
+/// 15s at most); what to tell.
+async fn revoke_grafana(name: &str) -> String {
+    let Some(ep) = config::load()
+        .ok()
+        .and_then(|cfg| cfg.clusters.get(name)?.grafana.clone())
+    else {
+        return String::new();
+    };
+    if grafana::token(name).is_none() {
+        return String::new();
+    }
+    let done = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let (_, _, client) = client(Some(name)).await?;
+        grafana::revoke(&client, &ep, name).await
+    })
+    .await;
+    match done {
+        Ok(Ok(n)) if n > 0 => " (its Grafana token revoked)".into(),
+        Ok(Ok(_)) => String::new(),
+        Ok(Err(e)) => format!(" (its Grafana token stays valid in Grafana: {e:#})"),
+        Err(_) => " (its Grafana token stays valid in Grafana: no answer)".into(),
+    }
+}
+
 /// A line typed without echo (a password), when there's a terminal.
 fn read_hidden(prompt: &str) -> Result<String> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -498,13 +523,15 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
             Ok(())
         }
         Cmd::Rm { name } => {
-            let mut cfg = config::load()?;
-            if cfg.clusters.remove(&name).is_none() {
+            if !config::load()?.clusters.contains_key(&name) {
                 bail!("no cluster named {name}");
             }
+            let revoked = revoke_grafana(&name).await;
+            let mut cfg = config::load()?;
+            cfg.clusters.remove(&name);
             config::save(&cfg)?;
             grafana::forget_token(&name)?;
-            println!("removed {name}");
+            println!("removed {name}{revoked}");
             Ok(())
         }
         Cmd::Discover {
@@ -1328,7 +1355,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                 })?;
                 let login = grafana::admin_login(&client, &ep).await;
                 let made = match &login {
-                    Ok((user, pass)) => grafana::make_token(&client, &ep, user, pass).await,
+                    Ok((user, pass)) => grafana::make_token(&client, &ep, &name, user, pass).await,
                     Err(e) => Err(anyhow::anyhow!("{e:#}")),
                 };
                 match made {
@@ -1345,7 +1372,7 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
                         .context(
                             "or pass a token you made: vigie grafana-connect --token-stdin < token",
                         )?;
-                        grafana::make_token(&client, &ep, &user, &pass).await?
+                        grafana::make_token(&client, &ep, &name, &user, &pass).await?
                     }
                 }
             };
@@ -1372,8 +1399,9 @@ async fn run_async(cmd: Cmd, cluster: Option<String>, json_out: bool) -> Result<
         }
         Cmd::GrafanaForget { name } => {
             let (name, _, _) = client(name.as_deref().or(cluster)).await?;
+            let revoked = revoke_grafana(&name).await;
             if grafana::forget_token(&name)? {
-                println!("{name}: Grafana token forgotten (the service account stays in Grafana)");
+                println!("{name}: Grafana token forgotten{revoked}");
             } else {
                 println!("{name}: no Grafana token");
             }

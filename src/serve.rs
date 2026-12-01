@@ -311,6 +311,17 @@ async fn rediscover(State(e): State<Shared>, Path(name): Path<String>) -> R {
 }
 
 async fn remove_cluster(State(e): State<Shared>, Path(name): Path<String>) -> R {
+    // Its Grafana token revoked in Grafana when the admin login can be read (best effort).
+    if crate::grafana::token(&name).is_some() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            if let Ok((c, client)) = e.cluster(&name).await
+                && let Some(ep) = &c.grafana
+            {
+                let _ = crate::grafana::revoke(&client, ep, &name).await;
+            }
+        })
+        .await;
+    }
     let mut cfg = config::load()?;
     if cfg.clusters.remove(&name).is_none() {
         return Err(Fail(
@@ -740,7 +751,7 @@ async fn connect_grafana(
                 .ok_or_else(|| bad("no Grafana found in this cluster (`vigie grafana-connect --url <its URL>`)"))?
         }
     };
-    let token = crate::grafana::connect_auto(&client, &ep).await.map_err(|e| {
+    let token = crate::grafana::connect_auto(&client, &ep, &name).await.map_err(|e| {
         bad(format!("{e:#}. Run `vigie grafana-connect {name}` in a terminal: it asks for the admin password (used once), or takes a token with --token-stdin"))
     })?;
     let n = crate::grafana::check(&client, &ep, &token)

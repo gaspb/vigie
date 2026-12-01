@@ -520,6 +520,7 @@ function tableView(id, table, t) {
       .children(cols.map((c) => div().flex_1().min_w(0).truncate().child(c))))
     .children(rows.map((r) => h_flex().gap(8).py(1)
       .children(r.map((v) => div().flex_1().min_w(0).truncate().text_color(typeof v === "number" ? t.foreground : t.muted).child(show(v))))))
+    .when(!rows.length, (e) => e.child(div().pt(6).text_color(t.dim).child("no data in this range")))
     .when((table.total ?? rows.length) > rows.length, (e) => e.child(div().pt(3).text_color(t.dim).child(`${rows.length} of ${table.total} rows`)));
 }
 

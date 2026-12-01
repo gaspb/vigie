@@ -64,7 +64,7 @@ vigie watch [<rev>] [--settle 2m] [--once]   follow a commit (HEAD) until it's l
 vigie alerts                           what alerts right now
 vigie dashboards [--workloads]          the cluster's Grafana dashboards
 vigie grafana-connect [<name>] [--url u] [--token-stdin] [--confirm name]   all of Grafana's, run by Grafana
-vigie grafana-forget [<name>]           its token forgotten
+vigie grafana-forget [<name>]           its token forgotten (and revoked in Grafana when it can)
 vigie dashboard <title> [--for deploy/api -n ns] [--since 1h]   a dashboard's panels, last value per series
 vigie promql '<query>' [--since 1h]
 vigie logql '<query>' [--since 1h]
@@ -177,8 +177,10 @@ vigie panes their name and icon. Open it from the command palette (Ctrl+Shift+P:
   Viewer service account `vigie` and a token, and keeps only the token, in `tokens/<name>.grafana` next to the
   config file (mode 600). The admin password is used once and not kept. When vigie can't read it (no access to the
   Secret, or a password changed in Grafana since), it asks for it; `--token-stdin` takes a token you made instead.
-  Requests to Grafana go through a port-forward (the API server's proxy drops the Authorization header), or to
-  `--url`.
+  Connecting again replaces the token this machine made for that cluster (the old one is revoked), and `vigie rm`
+  revokes it too. Text panels are shown as Grafana shows them (links open); a panel vigie doesn't draw (an alert
+  list, a plugin's) says so. Requests to Grafana go through a port-forward (the API server's proxy drops the
+  Authorization header), or to `--url`.
 
   ![](docs/dashboard.png)
 
@@ -218,7 +220,7 @@ The token is in `~/.local/state/vigie/serve.json`, readable only by you.
 | `GET /clusters/:c/object?group=&kind=&ns=&name=` | an object as JSON (Secrets show their keys only) |
 
 Updates: the engine looks for a newer release twice a day (`VIGIE_NO_UPDATE_CHECK=1` turns that off) and the panel
-offers **Update**, which runs `vigie update`.
+offers **Update**, which runs `vigie update` right there (an error, if any, shows under it).
 
 ## Releasing
 
